@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { LoopConfig, LoopKind, RefKind } from '../../shared/protocol';
+import { LoopConfig, LoopKind, PidSuggestion, RefKind } from '../../shared/protocol';
 import { consumePendingSuggestion, useClientStore } from '../shared/clientStore';
 import { PillSwitch } from '../shared/NoticeBanner';
+import { NumericInput } from '../shared/NumericInput';
 import { postEngine } from '../shared/vscodeApi';
 
 export const ClosedLoopInspector: React.FC<{ onPreviewChange: (cfg: LoopConfig) => void }> = ({ onPreviewChange }) => {
@@ -37,19 +38,35 @@ export const ClosedLoopInspector: React.FC<{ onPreviewChange: (cfg: LoopConfig) 
     { val: 0.0, dur: 1.0 },
   ]);
 
-  // Apply auto-tuned suggestion when routed from SysID tab
-  useEffect(() => {
-    if (!pendingLoopSuggestion) return;
-    const s = pendingLoopSuggestion;
+  const [appliedSuggestion, setAppliedSuggestion] = useState<PidSuggestion | null>(null);
+
+  const applySuggestionForLoop = (s: PidSuggestion, targetLoop: LoopKind): void => {
     const r = s.startRatio;
-    setKp(Number((s.velKp * r).toPrecision(5)));
-    setKi(Number((s.velKi * r).toPrecision(5)));
-    setKd(0);
+    if (targetLoop === 'pos_single') {
+      setKp(Number((s.singlePosKp * r).toPrecision(5)));
+      setKi(Number((s.singlePosKi * r).toPrecision(5)));
+      setKd(Number((s.singlePosKd * r).toPrecision(5)));
+    } else {
+      setKp(Number((s.velKp * r).toPrecision(5)));
+      setKi(Number((s.velKi * r).toPrecision(5)));
+      setKd(0);
+    }
     setPosKp(Number((s.posKp * r).toPrecision(5)));
     setPosKi(Number((s.posKi * r).toPrecision(5)));
     setPosKd(Number((s.posKd * r).toPrecision(5)));
+  };
+
+  // Apply auto-tuned suggestion when routed from SysID tab
+  useEffect(() => {
+    if (!pendingLoopSuggestion) return;
+    setAppliedSuggestion(pendingLoopSuggestion);
+    applySuggestionForLoop(pendingLoopSuggestion, loop);
     consumePendingSuggestion();
-  }, [pendingLoopSuggestion]);
+  }, [pendingLoopSuggestion, loop]);
+
+  useEffect(() => {
+    setAppliedSuggestion(null);
+  }, [state?.driver?.title]);
 
   const running = Boolean(state?.running && state?.runKind === 'loop');
   const drv = state?.driver ?? null;
@@ -95,18 +112,6 @@ export const ClosedLoopInspector: React.FC<{ onPreviewChange: (cfg: LoopConfig) 
       postEngine({ type: 'stopRun' });
       return;
     }
-    if (state?.safetyLimits && drv) {
-      const reqVel = loop === 'vel' ? Math.abs(amp) * 1.6 : posOutMax * 1.3;
-      postEngine({
-        type: 'setSafetyLimits',
-        limits: {
-          ...state.safetyLimits,
-          velMax: Math.max(state.safetyLimits.velMax, reqVel),
-          outMax: Math.min(drv.outMax, Math.max(state.safetyLimits.outMax, outMax)),
-        },
-      });
-    }
-
     postEngine({ type: 'startLoopRun', cfg });
   };
 
@@ -124,7 +129,13 @@ export const ClosedLoopInspector: React.FC<{ onPreviewChange: (cfg: LoopConfig) 
       <select
         className="ep-select"
         value={loop}
-        onChange={(e) => setLoop(e.target.value as LoopKind)}
+        onChange={(e) => {
+          const next = e.target.value as LoopKind;
+          setLoop(next);
+          if (appliedSuggestion) {
+            applySuggestionForLoop(appliedSuggestion, next);
+          }
+        }}
       >
         <option value="vel">单环速度闭环 (PI)</option>
         <option value="pos">串级位置闭环 (外位置 PID → 内速度 PID)</option>
@@ -145,38 +156,40 @@ export const ClosedLoopInspector: React.FC<{ onPreviewChange: (cfg: LoopConfig) 
         >
           <strong style={{ gridColumn: '1 / -1', fontSize: 11 }}>外环：位置环 → 速度参考</strong>
           <span>外环 Kp</span>
-          <input
-            type="number"
+          <NumericInput
             className="ep-input mono-num"
-            step={0.2}
+            step="any"
+            data-wheel-step={0.2}
             value={posKp}
-            onChange={(e) => setPosKp(Number(e.target.value) || 0)}
+            onValueChange={setPosKp}
           />
           <span>外环 Ki / Kd</span>
           <div style={{ display: 'flex', gap: 4 }}>
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
               style={{ width: '50%' }}
-              step={0.1}
+              step="any"
+              data-wheel-step={0.1}
               value={posKi}
-              onChange={(e) => setPosKi(Number(e.target.value) || 0)}
+              onValueChange={setPosKi}
             />
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
               style={{ width: '50%' }}
-              step={0.05}
+              step="any"
+              data-wheel-step={0.05}
               value={posKd}
-              onChange={(e) => setPosKd(Number(e.target.value) || 0)}
+              onValueChange={setPosKd}
             />
           </div>
           <span>限速 (±rad/s)</span>
-          <input
-            type="number"
+          <NumericInput
             className="ep-input mono-num"
+            min={0.1}
+            step="any"
+            data-wheel-step={1}
             value={posOutMax}
-            onChange={(e) => setPosOutMax(Math.max(0.1, Number(e.target.value) || 10))}
+            onValueChange={setPosOutMax}
           />
         </div>
       )}
@@ -196,77 +209,86 @@ export const ClosedLoopInspector: React.FC<{ onPreviewChange: (cfg: LoopConfig) 
           {loop === 'pos' ? '内环：速度环 → 扭矩/电流' : '主控制器参数'}
         </strong>
         <span>Kp</span>
-        <input
-          type="number"
+        <NumericInput
           className="ep-input mono-num"
-          step={0.05}
+          step="any"
+          data-wheel-step={0.05}
           value={kp}
-          onChange={(e) => setKp(Number(e.target.value) || 0)}
+          onValueChange={setKp}
         />
         <span>Ki</span>
-        <input
-          type="number"
+        <NumericInput
           className="ep-input mono-num"
-          step={0.1}
+          step="any"
+          data-wheel-step={0.1}
           value={ki}
-          onChange={(e) => setKi(Number(e.target.value) || 0)}
+          onValueChange={setKi}
         />
         {(loop === 'pos' || loop === 'pos_single') && (
           <>
             <span>Kd</span>
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
-              step={0.01}
+              step="any"
+              data-wheel-step={0.01}
               value={kd}
-              onChange={(e) => setKd(Number(e.target.value) || 0)}
+              onValueChange={setKd}
             />
           </>
         )}
         <span>积分/输出限幅</span>
         <div style={{ display: 'flex', gap: 4 }}>
-          <input
-            type="number"
+          <NumericInput
             className="ep-input mono-num"
             style={{ width: '50%' }}
             title="积分限幅 max_i"
+            min={0}
+            step="any"
+            data-wheel-step={0.5}
             value={iMax}
-            onChange={(e) => setIMax(Math.max(0, Number(e.target.value) || 0))}
+            onValueChange={setIMax}
           />
-          <input
-            type="number"
+          <NumericInput
             className="ep-input mono-num"
             style={{ width: '50%' }}
             title="输出限幅 max_out"
+            min={0}
+            step="any"
+            data-wheel-step={0.5}
             value={outMax}
-            onChange={(e) => setOutMax(Math.max(0, Number(e.target.value) || 0))}
+            onValueChange={setOutMax}
           />
         </div>
         <span>前馈 / 滤波(Hz)</span>
         <div style={{ display: 'flex', gap: 4 }}>
-          <input
-            type="number"
+          <NumericInput
             className="ep-input mono-num"
             style={{ width: '34%' }}
             title="前馈 ff"
+            step="any"
+            data-wheel-step={0.05}
             value={ff}
-            onChange={(e) => setFf(Number(e.target.value) || 0)}
+            onValueChange={setFf}
           />
-          <input
-            type="number"
+          <NumericInput
             className="ep-input mono-num"
             style={{ width: '33%' }}
             title="误差低通 Hz"
+            min={0}
+            step="any"
+            data-wheel-step={1}
             value={errFc}
-            onChange={(e) => setErrFc(Math.max(0, Number(e.target.value) || 0))}
+            onValueChange={setErrFc}
           />
-          <input
-            type="number"
+          <NumericInput
             className="ep-input mono-num"
             style={{ width: '33%' }}
             title="微分低通 Hz"
+            min={0}
+            step="any"
+            data-wheel-step={1}
             value={dFc}
-            onChange={(e) => setDFc(Math.max(0, Number(e.target.value) || 0))}
+            onValueChange={setDFc}
           />
         </div>
       </div>
@@ -312,44 +334,47 @@ export const ClosedLoopInspector: React.FC<{ onPreviewChange: (cfg: LoopConfig) 
         {refKind !== 'step' || multiStepCount === 1 ? (
           <>
             <span>目标幅值({refUnit})</span>
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
-              step={0.5}
+              step="any"
+              data-wheel-step={0.5}
               value={amp}
-              onChange={(e) => setAmp(Number(e.target.value) || 0)}
+              onValueChange={setAmp}
             />
             {refKind === 'sine' && (
               <>
                 <span>正弦频率 (Hz)</span>
-                <input
-                  type="number"
+                <NumericInput
                   className="ep-input mono-num"
-                  step={0.2}
+                  step="any"
+                  data-wheel-step={0.2}
+                  min={0.02}
                   value={freq}
-                  onChange={(e) => setFreq(Math.max(0.02, Number(e.target.value) || 1))}
+                  onValueChange={setFreq}
                 />
               </>
             )}
             {refKind === 'ramp' && (
               <>
                 <span>爬坡时间 (s)</span>
-                <input
-                  type="number"
+                <NumericInput
                   className="ep-input mono-num"
-                  step={0.2}
+                  step="any"
+                  data-wheel-step={0.2}
+                  min={0.05}
                   value={rampTime}
-                  onChange={(e) => setRampTime(Math.max(0.05, Number(e.target.value) || 1))}
+                  onValueChange={setRampTime}
                 />
               </>
             )}
             <span>持续时长 (s)</span>
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
-              step={0.5}
+              step="any"
+              data-wheel-step={0.5}
+              min={0.2}
               value={duration}
-              onChange={(e) => setDuration(Math.max(0.2, Number(e.target.value) || 2))}
+              onValueChange={setDuration}
             />
           </>
         ) : (
@@ -359,25 +384,25 @@ export const ClosedLoopInspector: React.FC<{ onPreviewChange: (cfg: LoopConfig) 
                 <span className="mono-num" style={{ fontSize: 10.5, width: 28 }}>
                   #{idx + 1}
                 </span>
-                <input
-                  type="number"
+                <NumericInput
                   className="ep-input mono-num"
                   style={{ flex: 1 }}
+                  step="any"
+                  data-wheel-step={0.5}
                   value={s.val}
-                  onChange={(e) => {
-                    const v = Number(e.target.value) || 0;
+                  onValueChange={(v) => {
                     setSteps((p) => p.map((it, k) => (k === idx ? { ...it, val: v } : it)));
                   }}
                 />
                 <span style={{ fontSize: 10 }}>{refUnit}</span>
-                <input
-                  type="number"
+                <NumericInput
                   className="ep-input mono-num"
                   style={{ width: 58 }}
-                  step={0.2}
+                  step="any"
+                  data-wheel-step={0.2}
+                  min={0.1}
                   value={s.dur}
-                  onChange={(e) => {
-                    const d = Math.max(0.1, Number(e.target.value) || 1);
+                  onValueChange={(d) => {
                     setSteps((p) => p.map((it, k) => (k === idx ? { ...it, dur: d } : it)));
                   }}
                 />

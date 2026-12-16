@@ -65,4 +65,12 @@ describe('Safety Supervisor & MultiTurn', () => {
     expect(s.tripped).toBe(true);
     expect(s.reason).toContain('超时');
   });
+
+  it('triggers feedback timeout when zero feed-forward torque accompanies active MIT gains', () => {
+    const s = new Supervisor({ velMax: 0, tempMax: 0, fbTimeout: 0.1 });
+    s.onFeedback(0.0, 0, 0, 0);
+    expect(s.filterOutput(1.0, 0.0, true)).toBe(0.0);
+    expect(s.tripped).toBe(true);
+    expect(s.reason).toContain('超时');
+  });
 });

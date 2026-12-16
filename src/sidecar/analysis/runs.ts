@@ -55,6 +55,7 @@ export class PidController {
   iOut = 0.0;
   dOut = 0.0;
   out = 0.0;
+  private hasPrev = false;
 
   constructor(
     public readonly kp: number,
@@ -77,7 +78,20 @@ export class PidController {
   }
 
   calculate(error: number, rawDt: number, derr?: number): number {
-    const dt = Math.min(Math.max(rawDt, 1e-4), 0.01);
+    if (!this.hasPrev || rawDt <= 0) {
+      this.hasPrev = true;
+      this.err = error;
+      this.lastErr = error;
+      this.dOut = derr !== undefined ? this.kd * derr : 0.0;
+      this.out = this.kp * this.err + this.iOut + this.dOut + this.ff;
+      if (this.maxOut <= 0.0) {
+        this.track(0.0);
+      } else if (Math.abs(this.out) > this.maxOut) {
+        this.track(Math.max(-this.maxOut, Math.min(this.maxOut, this.out)));
+      }
+      return this.out;
+    }
+    const dt = Math.min(Math.max(rawDt, 1e-4), 0.05);
     this.err = lowpass(this.err, error, this.errFc, dt);
     this.iOut = Math.max(-this.maxI, Math.min(this.maxI, this.iOut + this.ki * this.err * dt));
     const d = this.kd * (derr !== undefined ? derr : (this.err - this.lastErr) / dt);

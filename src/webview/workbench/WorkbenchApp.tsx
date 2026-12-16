@@ -12,6 +12,7 @@ import {
   sharedRing,
   useClientStore,
 } from '../shared/clientStore';
+import { NoticeBanner } from '../shared/NoticeBanner';
 import { loadSavedUiState, postEngine, postToHost, saveUiState } from '../shared/vscodeApi';
 import { WriteCard } from '../shared/WriteCard';
 import { ClosedLoopInspector } from './ClosedLoopPane';
@@ -21,7 +22,7 @@ import { SysIdInspector } from './SysIdPane';
 const TEXT_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
 
 export const WorkbenchApp: React.FC = () => {
-  const { lang, state, workbenchMode, sampleVersion, lastAnalysis } = useClientStore();
+  const { lang, state, workbenchMode, sampleVersion, lastAnalysis, notices } = useClientStore();
   const saved = loadSavedUiState({
     floating: false,
     sideCollapsed: false,
@@ -33,6 +34,7 @@ export const WorkbenchApp: React.FC = () => {
   const [sideCollapsed, setSideCollapsed] = useState<boolean>(Boolean(saved.sideCollapsed));
   const [sideWidth, setSideWidth] = useState<number>(Number(saved.sideWidth) || 325);
   const [floatRect, setFloatRect] = useState({ x: 16, y: 12, w: 325, h: 480 });
+  const layoutRef = useRef<HTMLElement | null>(null);
 
   const [windowSec, setWindowSec] = useState<number>(Number(saved.windowSec ?? 10));
   const [frozen, setFrozen] = useState(false);
@@ -55,9 +57,7 @@ export const WorkbenchApp: React.FC = () => {
 
   // Quick Write State inside Scope Inspector
   const [quickOut, setQuickOut] = useState(0);
-  const [appliedOut, setAppliedOut] = useState(0);
   const [quickMit, setQuickMit] = useState<MitCommand>({ ...ZERO_MIT });
-  const [appliedMit, setAppliedMit] = useState<MitCommand>({ ...ZERO_MIT });
 
   // Global Space / Escape E-Stop inside Workbench Webview (matches original _SpaceEstop)
   useEffect(() => {
@@ -67,8 +67,6 @@ export const WorkbenchApp: React.FC = () => {
       if (target && TEXT_TAGS.has(target.tagName)) return;
       if (ev.key === 'Escape' || ev.key === ' ') {
         ev.preventDefault();
-        setAppliedOut(0);
-        setAppliedMit({ ...ZERO_MIT });
         postEngine({ type: 'estop', reason: ev.key === ' ' ? '空格急停' : 'Esc 急停' });
       }
     };
@@ -106,11 +104,14 @@ export const WorkbenchApp: React.FC = () => {
     const sx = e.clientX;
     const sy = e.clientY;
     const orig = { ...floatRect };
+    const box = layoutRef.current?.getBoundingClientRect();
+    const maxX = box ? Math.max(8, box.width - Math.min(orig.w, box.width - 16) - 8) : 1200;
+    const maxY = box ? Math.max(8, box.height - Math.min(orig.h, box.height - 16) - 8) : 900;
     const onMove = (me: PointerEvent) => {
       setFloatRect((r) => ({
         ...r,
-        x: Math.max(4, orig.x + (me.clientX - sx)),
-        y: Math.max(4, orig.y + (me.clientY - sy)),
+        x: Math.max(8, Math.min(maxX, orig.x + (me.clientX - sx))),
+        y: Math.max(8, Math.min(maxY, orig.y + (me.clientY - sy))),
       }));
     };
     const onUp = () => {
@@ -127,11 +128,14 @@ export const WorkbenchApp: React.FC = () => {
     const sx = e.clientX;
     const sy = e.clientY;
     const orig = { ...floatRect };
+    const box = layoutRef.current?.getBoundingClientRect();
+    const maxW = box ? Math.max(260, box.width - orig.x - 8) : 800;
+    const maxH = box ? Math.max(200, box.height - orig.y - 8) : 900;
     const onMove = (me: PointerEvent) => {
       setFloatRect((r) => ({
         ...r,
-        w: Math.max(260, orig.w + (me.clientX - sx)),
-        h: Math.max(220, orig.h + (me.clientY - sy)),
+        w: Math.max(260, Math.min(maxW, orig.w + (me.clientX - sx))),
+        h: Math.max(200, Math.min(maxH, orig.h + (me.clientY - sy))),
       }));
     };
     const onUp = () => {
@@ -186,6 +190,28 @@ export const WorkbenchApp: React.FC = () => {
   const smp = state?.latestSample ?? null;
   const active = Boolean(state?.active);
   const tripped = Boolean(state?.tripped);
+  const appliedOut = state?.targetOut ?? 0;
+  const appliedMit = state?.targetMit ?? ZERO_MIT;
+  const outLimitMax =
+    drv && state?.safetyLimits.outEnabled && state.safetyLimits.outMax > 0
+      ? Math.min(drv.outMax, state.safetyLimits.outMax)
+      : drv?.outMax ?? 10;
+
+  useEffect(() => {
+    setQuickOut(0);
+    setQuickMit({ ...ZERO_MIT });
+  }, [drv?.title]);
+
+  const prevActiveRef = useRef(active);
+  const prevTrippedRef = useRef(tripped);
+  useEffect(() => {
+    if ((prevActiveRef.current && !active) || (!prevTrippedRef.current && tripped)) {
+      setQuickOut(0);
+      setQuickMit({ ...ZERO_MIT });
+    }
+    prevActiveRef.current = active;
+    prevTrippedRef.current = tripped;
+  }, [active, tripped]);
   const bounds = sharedRing.timeBounds();
   const totalSpan = Math.max(0.001, bounds.max - bounds.min);
 
@@ -318,14 +344,19 @@ export const WorkbenchApp: React.FC = () => {
                 <button
                   type="button"
                   className="ep-btn danger mini"
-                  onClick={() => {
-                    setAppliedOut(0);
-                    setAppliedMit({ ...ZERO_MIT });
-                    postEngine({ type: 'estop', reason: '工作台工具栏急停' });
-                  }}
+                  onClick={() => postEngine({ type: 'estop', reason: '工作台工具栏急停' })}
                   title="空格 / Esc 快捷键立即零扭矩急停"
                 >
-                  ⛔ 急停
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path
+                      d="M5.2 1.5h5.6l3.7 3.7v5.6l-3.7 3.7H5.2L1.5 10.8V5.2l3.7-3.7z"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinejoin="round"
+                    />
+                    <rect x="5.7" y="5.7" width="4.6" height="4.6" rx="0.8" fill="currentColor" />
+                  </svg>
+                  急停
                 </button>
                 {tripped && (
                   <button
@@ -418,7 +449,7 @@ export const WorkbenchApp: React.FC = () => {
             </div>
           )}
 
-          <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+          <div className="wb-group wb-group-end" style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
             <button
               type="button"
               className="ep-btn ghost mini"
@@ -429,6 +460,15 @@ export const WorkbenchApp: React.FC = () => {
             </button>
           </div>
         </div>
+        {notices[0] && (
+          <div className="wb-notice-bar">
+            <NoticeBanner
+              notice={notices[0]}
+              actionLabel={tripped && notices[0].area === 'safety' ? tr(lang, 'sb.unlock') : undefined}
+              onAction={tripped ? () => postEngine({ type: 'resetSafety' }) : undefined}
+            />
+          </div>
+        )}
       </div>
 
       {/* Main Content Area */}
@@ -436,6 +476,7 @@ export const WorkbenchApp: React.FC = () => {
         <RegisterView />
       ) : (
         <main
+          ref={layoutRef}
           className={`wb-layout ${floating ? 'panel-floating' : ''} ${sideCollapsed ? 'side-collapsed' : ''}`}
           style={!floating ? ({ '--side-width': `${sideWidth}px` } as React.CSSProperties) : undefined}
         >
@@ -491,43 +532,44 @@ export const WorkbenchApp: React.FC = () => {
             <div className="wb-side-scroll">
               {workbenchMode === 'scope' && (
                 <>
-                  <div style={{ display: 'flex', gap: 4 }}>
-                    <button
-                      type="button"
-                      className="ep-btn ghost mini"
-                      style={{ flex: 1 }}
-                      onClick={() =>
-                        setVisibility({
-                          pos: true,
-                          refPos: true,
-                          vel: true,
-                          refVel: true,
-                          outCmd: true,
-                          outFb: true,
-                          temp: true,
-                        })
-                      }
-                    >
-                      显示全部
-                    </button>
-                    <button
-                      type="button"
-                      className="ep-btn ghost mini"
-                      style={{ flex: 1 }}
-                      onClick={() =>
-                        setVisibility({
-                          pos: false,
-                          refPos: false,
-                          vel: false,
-                          refVel: false,
-                          outCmd: false,
-                          outFb: false,
-                          temp: false,
-                        })
-                      }
-                    >
-                      隐藏全部
-                    </button>
+                  <div className="sub-heading" style={{ marginTop: 0 }}>
+                    <span>实时通道</span>
+                    <div style={{ marginLeft: 'auto', display: 'flex', gap: 4 }}>
+                      <button
+                        type="button"
+                        className="ep-btn ghost mini compact-pill"
+                        onClick={() =>
+                          setVisibility({
+                            pos: true,
+                            refPos: true,
+                            vel: true,
+                            refVel: true,
+                            outCmd: true,
+                            outFb: true,
+                            temp: true,
+                          })
+                        }
+                      >
+                        全显
+                      </button>
+                      <button
+                        type="button"
+                        className="ep-btn ghost mini compact-pill"
+                        onClick={() =>
+                          setVisibility({
+                            pos: false,
+                            refPos: false,
+                            vel: false,
+                            refVel: false,
+                            outCmd: false,
+                            outFb: false,
+                            temp: false,
+                          })
+                        }
+                      >
+                        全隐
+                      </button>
+                    </div>
                   </div>
 
                   {/* EmberProbe Swatch Curve Cards */}
@@ -546,8 +588,18 @@ export const WorkbenchApp: React.FC = () => {
                         </span>
                         <span className="unit-pill">rad</span>
                       </div>
+                      <button
+                        type="button"
+                        className={`ref-chip ${visibility.refPos ? 'on' : ''}`}
+                        onClick={() => setVisibility((v) => ({ ...v, refPos: !v.refPos }))}
+                        title="切换位置参考目标曲线"
+                      >
+                        参考
+                      </button>
                       <span className="value-number mono-num">
-                        {smp ? (posMode === 'multi' ? smp.posMt : smp.posRaw).toFixed(4) : '—'}
+                        {smp && Number.isFinite(posMode === 'multi' ? smp.posMt : smp.posRaw)
+                          ? (posMode === 'multi' ? smp.posMt : smp.posRaw).toFixed(4)
+                          : '—'}
                       </span>
                     </div>
 
@@ -562,8 +614,16 @@ export const WorkbenchApp: React.FC = () => {
                         <span className="value-name">输出轴速度</span>
                         <span className="unit-pill">rad/s</span>
                       </div>
+                      <button
+                        type="button"
+                        className={`ref-chip ${visibility.refVel ? 'on' : ''}`}
+                        onClick={() => setVisibility((v) => ({ ...v, refVel: !v.refVel }))}
+                        title="切换速度参考目标曲线"
+                      >
+                        参考
+                      </button>
                       <span className="value-number mono-num">
-                        {smp ? smp.vel.toFixed(3) : '—'}
+                        {smp && Number.isFinite(smp.vel) ? smp.vel.toFixed(3) : '—'}
                       </span>
                     </div>
 
@@ -595,7 +655,7 @@ export const WorkbenchApp: React.FC = () => {
                         <span className="unit-pill">{drv?.outUnit ?? 'Nm'}</span>
                       </div>
                       <span className="value-number mono-num">
-                        {smp ? smp.outFb.toFixed(3) : '—'}
+                        {smp && Number.isFinite(smp.outFb) ? smp.outFb.toFixed(3) : '—'}
                       </span>
                     </div>
 
@@ -651,16 +711,13 @@ export const WorkbenchApp: React.FC = () => {
                         value={quickMit.p}
                         appliedValue={appliedMit.p}
                         disabled={!drv}
+                        canApply={active}
                         onChange={(p) => setQuickMit((m) => ({ ...m, p }))}
-                        onApply={() => {
-                          setAppliedMit({ ...quickMit });
-                          postEngine({ type: 'setTargetMit', cmd: quickMit });
-                        }}
+                        onApply={(p) => postEngine({ type: 'setTargetMit', cmd: { ...quickMit, p } })}
                         onZero={() => {
                           const next = { ...quickMit, p: 0 };
                           setQuickMit(next);
                           if (active) {
-                            setAppliedMit(next);
                             postEngine({ type: 'setTargetMit', cmd: next });
                           }
                         }}
@@ -675,86 +732,74 @@ export const WorkbenchApp: React.FC = () => {
                         value={quickMit.v}
                         appliedValue={appliedMit.v}
                         disabled={!drv}
+                        canApply={active}
                         onChange={(v) => setQuickMit((m) => ({ ...m, v }))}
-                        onApply={() => {
-                          setAppliedMit({ ...quickMit });
-                          postEngine({ type: 'setTargetMit', cmd: quickMit });
-                        }}
+                        onApply={(v) => postEngine({ type: 'setTargetMit', cmd: { ...quickMit, v } })}
                         onZero={() => {
                           const next = { ...quickMit, v: 0 };
                           setQuickMit(next);
                           if (active) {
-                            setAppliedMit(next);
                             postEngine({ type: 'setTargetMit', cmd: next });
                           }
                         }}
                       />
                       <WriteCard
                         label="Kp"
-                        min={0}
-                        max={500}
-                        step={1}
+                        min={state.limits.kpMin}
+                        max={state.limits.kpMax}
+                        step={state.limits.kpMax - state.limits.kpMin > 800 ? 5 : 1}
                         decimals={2}
                         value={quickMit.kp}
                         appliedValue={appliedMit.kp}
                         disabled={!drv}
+                        canApply={active}
                         onChange={(kp) => setQuickMit((m) => ({ ...m, kp }))}
-                        onApply={() => {
-                          setAppliedMit({ ...quickMit });
-                          postEngine({ type: 'setTargetMit', cmd: quickMit });
-                        }}
+                        onApply={(kp) => postEngine({ type: 'setTargetMit', cmd: { ...quickMit, kp } })}
                         onZero={() => {
                           const next = { ...quickMit, kp: 0 };
                           setQuickMit(next);
                           if (active) {
-                            setAppliedMit(next);
                             postEngine({ type: 'setTargetMit', cmd: next });
                           }
                         }}
                       />
                       <WriteCard
                         label="Kd"
-                        min={0}
-                        max={5}
-                        step={0.05}
+                        min={state.limits.kdMin}
+                        max={state.limits.kdMax}
+                        step={state.limits.kdMax - state.limits.kdMin > 50 ? 0.5 : 0.05}
                         decimals={3}
                         value={quickMit.kd}
                         appliedValue={appliedMit.kd}
                         disabled={!drv}
+                        canApply={active}
                         onChange={(kd) => setQuickMit((m) => ({ ...m, kd }))}
-                        onApply={() => {
-                          setAppliedMit({ ...quickMit });
-                          postEngine({ type: 'setTargetMit', cmd: quickMit });
-                        }}
+                        onApply={(kd) => postEngine({ type: 'setTargetMit', cmd: { ...quickMit, kd } })}
                         onZero={() => {
                           const next = { ...quickMit, kd: 0 };
                           setQuickMit(next);
                           if (active) {
-                            setAppliedMit(next);
                             postEngine({ type: 'setTargetMit', cmd: next });
                           }
                         }}
                       />
                       <WriteCard
                         label="前馈 t"
-                        unit="Nm"
-                        min={-(state.safetyLimits.outEnabled ? Math.min(drv.outMax, state.safetyLimits.outMax) : drv.outMax)}
-                        max={state.safetyLimits.outEnabled ? Math.min(drv.outMax, state.safetyLimits.outMax) : drv.outMax}
+                        unit={drv.outUnit}
+                        min={-outLimitMax}
+                        max={outLimitMax}
                         step={0.1}
                         decimals={3}
                         value={quickMit.t}
                         appliedValue={appliedMit.t}
                         disabled={!drv}
+                        canApply={active}
                         onChange={(t) => setQuickMit((m) => ({ ...m, t }))}
-                        onApply={() => {
-                          setAppliedMit({ ...quickMit });
-                          postEngine({ type: 'setTargetMit', cmd: quickMit });
-                        }}
+                        onApply={(t) => postEngine({ type: 'setTargetMit', cmd: { ...quickMit, t } })}
                         onZero={() => {
                           const next = { ...quickMit, t: 0 };
                           setQuickMit(next);
                           if (active) {
-                            setAppliedMit(next);
                             postEngine({ type: 'setTargetMit', cmd: next });
                           }
                         }}
@@ -763,10 +808,7 @@ export const WorkbenchApp: React.FC = () => {
                         type="button"
                         className="ep-btn"
                         disabled={!active}
-                        onClick={() => {
-                          setAppliedMit({ ...quickMit });
-                          postEngine({ type: 'setTargetMit', cmd: quickMit });
-                        }}
+                        onClick={() => postEngine({ type: 'setTargetMit', cmd: quickMit })}
                       >
                         应用 MIT 参数
                       </button>
@@ -776,22 +818,19 @@ export const WorkbenchApp: React.FC = () => {
                       <WriteCard
                         label={`目标${drv?.outName ?? '扭矩'}`}
                         unit={drv?.outUnit ?? 'Nm'}
-                        min={-(drv ? Math.min(drv.outMax, state?.safetyLimits.outMax || drv.outMax) : 10)}
-                        max={drv ? Math.min(drv.outMax, state?.safetyLimits.outMax || drv.outMax) : 10}
+                        min={-outLimitMax}
+                        max={outLimitMax}
                         step={0.05}
                         decimals={3}
                         value={quickOut}
                         appliedValue={appliedOut}
                         disabled={!drv}
+                        canApply={active}
                         canZeroImmediate={active}
                         onChange={setQuickOut}
-                        onApply={() => {
-                          setAppliedOut(quickOut);
-                          postEngine({ type: 'setTargetOut', value: quickOut });
-                        }}
+                        onApply={(val) => postEngine({ type: 'setTargetOut', value: val })}
                         onZero={() => {
                           setQuickOut(0);
-                          setAppliedOut(0);
                           postEngine({ type: 'zeroOutput' });
                         }}
                       />
@@ -799,10 +838,7 @@ export const WorkbenchApp: React.FC = () => {
                         type="button"
                         className="ep-btn"
                         disabled={!active}
-                        onClick={() => {
-                          setAppliedOut(quickOut);
-                          postEngine({ type: 'setTargetOut', value: quickOut });
-                        }}
+                        onClick={() => postEngine({ type: 'setTargetOut', value: quickOut })}
                       >
                         应用指令
                       </button>
@@ -828,23 +864,20 @@ export const WorkbenchApp: React.FC = () => {
                 {workbenchMode === 'scope'
                   ? tr(lang, 'wb.history')
                   : workbenchMode === 'sysid'
-                    ? '幅频 / 相频波特图与闭环带宽预测'
-                    : '闭环跟踪响应与 P/I/D 内环分量'}
+                    ? '幅频 / 相频波特图与闭环预测'
+                    : '闭环跟踪响应与 P/I/D 分量'}
               </strong>
               <span className="mono-num">
                 {workbenchMode === 'scope'
                   ? `${visMin.toFixed(2)}s ~ ${visMax.toFixed(2)}s`
-                  : lastAnalysis?.title ?? '等待运行测试'}
-              </span>
-              <span className="chart-hint">
-                滚轮缩放 · 右键拖拽平移 · 双击复位 · 拖分隔条调窗口占高
+                  : lastAnalysis?.title ?? '等待运行'}
               </span>
               <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 5 }}>
                 <button
                   type="button"
                   className="ep-btn ghost mini"
                   onClick={handleResetZoom}
-                  title="复位全部横纵轴缩放到自动适配（也可在图表内双击）"
+                  title="复位全部横纵轴缩放（也可双击图表）"
                 >
                   {tr(lang, 'wb.resetZoom')}
                 </button>
@@ -852,13 +885,10 @@ export const WorkbenchApp: React.FC = () => {
                   type="button"
                   className="ep-btn ghost mini"
                   onClick={() => setEqualizeToken((t) => t + 1)}
-                  title="将上下各波形窗口恢复等高均分（也可双击窗口间分隔条）"
+                  title="等高均分各波形窗口（也可双击分隔条）"
                 >
                   {tr(lang, 'wb.equalizeRows')}
                 </button>
-                <span className="mono-num" style={{ marginLeft: 4 }}>
-                  缓存 {sharedRing.count} 点 · Space/Esc 急停
-                </span>
               </div>
             </div>
 
@@ -940,9 +970,7 @@ export const WorkbenchApp: React.FC = () => {
                   <div className="range-timeline-labels mono-num">
                     <span>{bounds.min.toFixed(1)}s</span>
                     <span>
-                      {frozen || customRange
-                        ? '已锁定视口（拖动滑块平移 · 点击空白恢复跟随）'
-                        : '跟随最新采样'}
+                      {frozen || customRange ? '已锁定视口' : '实时跟随'}
                     </span>
                     <span>{bounds.max.toFixed(1)}s</span>
                   </div>

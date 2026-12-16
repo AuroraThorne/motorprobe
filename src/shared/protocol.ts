@@ -315,6 +315,8 @@ export interface EngineState {
   tripped: boolean;
   tripReason: string;
   safetyLimits: SafetyLimits;
+  targetOut: number;
+  targetMit: MitCommand;
   posMt: number;
   latency: LatencyStats | null;
   rawPeriodicActive: boolean;

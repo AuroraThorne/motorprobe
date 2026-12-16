@@ -163,7 +163,12 @@ export class GdDriver extends Driver {
   override describe(canId: number, data: Uint8Array, tx: boolean): string {
     if (!tx && canId === this.fbId && data.length === 8 && data[0] === GD_QUERY_STATUS) {
       const fb = this.parse(canId, data);
-      return fb ? `位置: ${fb.pos.toFixed(5)} rad, 速度: ${fb.vel.toFixed(3)} rad/s, 扭矩: ${fb.out >= 0 ? '+' : ''}${fb.out.toFixed(2)} Nm, ${this.codeText(fb.code)}` : '';
+      if (!fb) return '';
+      const posTxt = fb.pos.toFixed(4).padStart(9, ' ');
+      const velTxt = fb.vel.toFixed(3).padStart(8, ' ');
+      const trqSign = fb.out >= 0 ? '+' : '';
+      const trqTxt = (trqSign + fb.out.toFixed(3)).padStart(8, ' ');
+      return `位置: ${posTxt} rad, 速度: ${velTxt} rad/s, 扭矩: ${trqTxt} Nm, ${this.codeText(fb.code)}`;
     }
     if (tx && canId === this.mitId && data.length === 8) return 'GD MIT 控制';
     if (tx && canId === this.txId && data.length >= 2) {

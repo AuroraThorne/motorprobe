@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { EngineEvent, ExciteConfig, ScanEntry } from '../src/shared/protocol';
+import { CanBus, createFrame, Frame } from '../src/sidecar/bus/types';
 import { Engine } from '../src/sidecar/engine';
 import { makeDriver } from '../src/sidecar/drivers/catalog';
 import { DemoBus, DjiSimMotor, DmSimMotor, GdSimMotor } from '../src/sidecar/sim/demo';
@@ -191,7 +192,14 @@ describe('Engine integration with 2 kHz DemoBus', () => {
   }, 10_000);
 
   it('runs the GD extended-frame torque driver on DemoBus with a zero-torque E-Stop', async () => {
-    const engine = new Engine(() => {});
+    const sentFrames: Array<{ canId: number; dataHex: string }> = [];
+    const engine = new Engine((ev) => {
+      if (ev.type === 'frames') {
+        for (const f of ev.frames) {
+          if (f.tx) sentFrames.push({ canId: f.canId, dataHex: f.dataHex });
+        }
+      }
+    });
     const bus = new DemoBus();
     try {
       engine.connectBus(bus, '演示台');
@@ -199,15 +207,135 @@ describe('Engine integration with 2 kHz DemoBus', () => {
       const motor = bus.motor(GdSimMotor, 6);
       expect(await waitUntil(() => engine.lastFb !== null, 1000)).toBe(true);
       expect(engine.lastFb?.temp).toBe(Number.NaN);
+      expect(engine.latencyStats()).not.toBeNull();
+
       engine.handleCommand({ type: 'setTargetOut', value: 0.5 });
       engine.doEnable();
       expect(await waitUntil(() => Math.abs(engine.lastFb!.out - 0.5) < 0.02, 1000)).toBe(true);
       expect(motor.directTorque).toBe(true);
+
+      // E-Stop sends zero torque only (no freewheel 01 0E or brake 0x18)
+      const beforeEstop = sentFrames.length;
       engine.doEstop('GD 演示台急停');
       expect(engine.safety.tripped).toBe(true);
       expect(await waitUntil(() => Math.abs(engine.lastFb!.out) < 0.02, 500)).toBe(true);
+      expect(
+        await waitUntil(() => sentFrames.slice(beforeEstop).some((f) => f.dataHex.startsWith('1B 0E 00 00')), 500),
+      ).toBe(true);
+      expect(sentFrames.slice(beforeEstop).some((f) => f.dataHex.startsWith('01 0E'))).toBe(false);
+
+      // Explicit stop sends zero torque and freewheel 01 0E
+      engine.handleCommand({ type: 'resetSafety' });
+      const beforeDisable = sentFrames.length;
+      engine.doDisable();
+      expect(
+        await waitUntil(() => sentFrames.slice(beforeDisable).some((f) => f.dataHex.startsWith('01 0E')), 500),
+      ).toBe(true);
+
+      // MIT mode reports torque feedback and wraps multi-turn position past +-3.2768 turns
+      motor.plant.pos = 3.5 * 2 * Math.PI;
+      engine.handleCommand({ type: 'setMode', mode: 'mit' });
+      engine.handleCommand({ type: 'setTargetMit', cmd: { p: 3.5 * 2 * Math.PI, v: 0, kp: 10, kd: 0, t: 0.8 } });
+      engine.doEnable();
+      expect(await waitUntil(() => Math.abs(engine.lastFb!.out) > 0.2, 800)).toBe(true);
+      const unwrapped = engine.lastFb!.pos;
+      expect(Number.isFinite(unwrapped)).toBe(true);
+      expect(Math.abs(unwrapped)).toBeLessThan(Math.PI * 7);
     } finally {
       engine.shutdown();
+    }
+  });
+
+  it('updates driver limits on register write, changes DM motor/master IDs atomically, and deduplicates fault notices', async () => {
+    const notices: string[] = [];
+    const engine = new Engine((ev) => {
+      if (ev.type === 'notice' && ev.level === 'error' && ev.area === 'control') {
+        notices.push(ev.text);
+      }
+    });
+    const bus = new DemoBus();
+    try {
+      engine.connectBus(bus, '演示台');
+      engine.doSetDriver(makeDriver('dm', 'HM9816G9', 1, 0));
+      expect(await waitUntil(() => engine.limitsOk && engine.lastFb !== null, 2000)).toBe(true);
+
+      // Writing 0x15 (p_max) updates driver limits immediately without requiring manual reload
+      engine.doWriteReg(0x15, 6.28);
+      expect(await waitUntil(() => Math.abs(engine.lim.pMax - 6.28) < 1e-3, 1500)).toBe(true);
+
+      // Change motor ID 1 -> 4 and master ID 0 -> 0x14, then save and verify feedback on new IDs
+      engine.handleCommand({ type: 'changeMotorIds', newMotorId: 4, newMasterId: 0x14 });
+      expect(
+        await waitUntil(() => engine.driver?.motorId === 4 && engine.driver?.masterId === 0x14, 2000),
+      ).toBe(true);
+      engine.lastFb = null;
+      expect(await waitUntil(() => engine.lastFb !== null, 1000)).toBe(true);
+
+      // Inject fault and verify notice is emitted once per fault transition rather than every 1 kHz frame
+      const sim = bus.motor(DmSimMotor, 4);
+      sim.injectFault(0x0a);
+      await new Promise((r) => setTimeout(r, 120));
+      expect(engine.safety.tripped).toBe(true);
+      expect(notices.length).toBe(1);
+    } finally {
+      engine.shutdown();
+    }
+  });
+
+  it('allows DM-J6006-2EC to enable immediately with default limits and registers DM-J4310/J4340', () => {
+    const j4310 = makeDriver('dm', 'DM-J4310-2EC', 1, 0);
+    const j4340 = makeDriver('dm', 'DM-J4340-2EC', 2, 0);
+    const j6006 = makeDriver('dm', 'DM-J6006-2EC', 3, 0);
+    expect(j4310.caps.registers).toBe(true);
+    expect(j4340.caps.registers).toBe(true);
+    expect(j6006.caps.registers).toBe(false);
+    expect(j6006.ready).toBe(true);
+
+    const engine = new Engine(() => {});
+    const bus = new DemoBus();
+    try {
+      engine.connectBus(bus, '演示台');
+      engine.doSetDriver(j6006);
+      expect(engine.limitsOk).toBe(true);
+      expect(engine.buildState().queueCount).toBe(0);
+    } finally {
+      engine.shutdown();
+    }
+  });
+
+  it('prevents RM 6623 velocity spikes when batched frames share microsecond-apart RX timestamps', () => {
+    const frames: Frame[] = [];
+    // Simulate 10 rad/s across the +-pi wrap, delivered in microsecond-apart bursts every 5 ms
+    for (let k = 0; k < 6; k++) {
+      const burstTime = 1.0 + k * 0.005;
+      for (let sub = 0; sub < 2; sub++) {
+        const realTime = burstTime + sub * 0.001;
+        const pos = ((realTime - 1.0) * 10 + 3.1) % (2 * Math.PI);
+        const ang = Math.round((pos / (2 * Math.PI)) * 8192) % 8192;
+        const data = new Uint8Array([ang >> 8, ang & 0xff, 0, 20, 0, 0, 0, 0]);
+        frames.push(createFrame(burstTime + sub * 5e-6, 0x205, data));
+      }
+    }
+    const stubBus: CanBus = {
+      name: 'stub',
+      bitrate: 1_000_000,
+      open() {},
+      close() {},
+      send() {},
+      recvAll: () => frames.splice(0, frames.length),
+      statusText: () => 'OK',
+    };
+    const engine = new Engine(() => {});
+    try {
+      engine.bus = stubBus;
+      engine.doSetDriver(makeDriver('dji', 'RM 6623', 0));
+      engine.stepOnce();
+      expect(engine.lastFb).not.toBeNull();
+      expect(Number.isFinite(engine.lastFb!.vel)).toBe(true);
+      expect(engine.lastFb!.vel).toBeGreaterThan(5);
+      expect(engine.lastFb!.vel).toBeLessThan(20);
+    } finally {
+      engine.bus = null;
     }
   });
 });

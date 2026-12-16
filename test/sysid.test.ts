@@ -197,4 +197,16 @@ describe('System Identification & Closed-Loop PID Auto-Tuning', () => {
     const curves = sysid.predictedClosedLoop(model, sCustom, 0.002, 500);
     expect(curves.f.length).toBe(curves.velDb.length);
   });
+
+  it('avoids a first-tick derivative spike when rawDt is zero and supports 50 Hz dt', () => {
+    const pid = new (class extends LoopRun {
+      constructor() {
+        super(baseLoopCfg({ loop: 'pos', kp: 1.0, ki: 2.0, posKp: 3.0, posKd: 0.5, posOutMax: 50 }));
+      }
+    })();
+    expect(pid.outerPid.calculate(2.0, 0)).toBeCloseTo(6.0, 6);
+    expect(pid.innerPid.calculate(1.0, 0)).toBeCloseTo(1.0, 6);
+    const second = pid.innerPid.calculate(1.0, 0.02);
+    expect(second).toBeCloseTo(1.04, 6); // kp*1.0 + ki*1.0*0.02 = 1.0 + 0.04
+  });
 });

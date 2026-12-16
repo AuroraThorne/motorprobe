@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { REG_BY_NAME, REG_BY_RID, REGISTERS, SRC_TEXT, TYPE_TXT } from '../../shared/registers';
 import { consumeImportedRegs, useClientStore } from '../shared/clientStore';
 import { PillSwitch } from '../shared/NoticeBanner';
+import { NumericInput } from '../shared/NumericInput';
 import { postEngine, postToHost } from '../shared/vscodeApi';
 
 export const RegisterView: React.FC = () => {
@@ -12,6 +13,7 @@ export const RegisterView: React.FC = () => {
   const [showIdModal, setShowIdModal] = useState(false);
   const [newMotorId, setNewMotorId] = useState(1);
   const [newMasterHex, setNewMasterHex] = useState('0');
+  const [idModalError, setIdModalError] = useState('');
 
   const drv = state?.driver ?? null;
   const hasRegs = Boolean(drv?.caps.registers);
@@ -30,7 +32,7 @@ export const RegisterView: React.FC = () => {
     const patch: Record<number, string> = {};
     for (const [k, v] of Object.entries(importedRegs)) {
       const byName = REG_BY_NAME.get(k);
-      const rid = byName ? byName.rid : k.startsWith('0x') ? parseInt(k, 16) : parseInt(k, 10);
+      const rid = byName ? byName.rid : k.toLowerCase().startsWith('0x') ? parseInt(k, 16) : parseInt(k, 10);
       const reg = REG_BY_RID.get(rid);
       if (reg && !reg.ro && Number.isFinite(Number(v))) {
         patch[rid] = String(v);
@@ -62,13 +64,23 @@ export const RegisterView: React.FC = () => {
   };
 
   const handleWriteModified = (): void => {
+    const written: number[] = [];
     for (const [ridStr, raw] of Object.entries(edits)) {
       const trimmed = raw.trim();
       if (!trimmed) continue;
       const num = Number(trimmed);
       if (Number.isFinite(num)) {
-        postEngine({ type: 'writeReg', rid: Number(ridStr), value: num });
+        const rid = Number(ridStr);
+        postEngine({ type: 'writeReg', rid, value: num });
+        written.push(rid);
       }
+    }
+    if (written.length > 0) {
+      setEdits((prev) => {
+        const next = { ...prev };
+        for (const rid of written) delete next[rid];
+        return next;
+      });
     }
   };
 
@@ -128,9 +140,13 @@ export const RegisterView: React.FC = () => {
 
       {!hasRegs ? (
         <div className="chart-box" style={{ justifyContent: 'center', alignItems: 'center', color: 'var(--vscode-descriptionForeground)' }}>
-          {drv
-            ? '当前大疆电调协议无 0x7FF 参数寄存器表（电调 ID 与电流环开关请通过拨码开关或 RoboMaster Assistant 配置）。'
-            : '选择达妙 DM 或 HM 关节电机后，可在此读写 0x00~0x51 全部寄存器并保存到 Flash。'}
+          {!drv
+            ? '选择支持 CAN 参数表的达妙 DM 或 HM 关节电机后，可在此读写 0x00~0x51 全部寄存器并保存到 Flash。'
+            : drv.protocol === 'dji'
+              ? '当前大疆电调协议无 0x7FF 参数寄存器表（电调 ID 与电流环开关请通过拨码开关或 RoboMaster Assistant 配置）。'
+              : drv.protocol === 'gd'
+                ? '高擎 GD 经典 CAN 无达妙 0x7FF 寄存器表。'
+                : '当前型号不支持通过 CAN 读写 0x7FF 参数寄存器（将使用默认 MIT 量程，参数请通过厂家调试工具配置）。'}
         </div>
       ) : (
         <>
@@ -168,7 +184,10 @@ export const RegisterView: React.FC = () => {
               type="button"
               className="ep-btn ghost"
               disabled={blocked}
-              onClick={() => setShowIdModal(true)}
+              onClick={() => {
+                setIdModalError('');
+                setShowIdModal(true);
+              }}
             >
               修改 ID…
             </button>
@@ -249,7 +268,17 @@ export const RegisterView: React.FC = () => {
                       </td>
                       <td>
                         {r.ro ? (
-                          <span style={{ color: 'var(--vscode-descriptionForeground)', fontSize: 10.5 }}>只读保护</span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span style={{ color: 'var(--vscode-descriptionForeground)', fontSize: 10.5 }}>只读保护</span>
+                            <button
+                              type="button"
+                              className="ep-btn ghost mini"
+                              onClick={() => postEngine({ type: 'readReg', rid: r.rid })}
+                              title="单独读取该只读寄存器"
+                            >
+                              读
+                            </button>
+                          </div>
                         ) : (
                           <div style={{ display: 'flex', gap: 4 }}>
                             <input
@@ -314,22 +343,31 @@ export const RegisterView: React.FC = () => {
             </p>
             <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 8, alignItems: 'center' }}>
               <span>新电机 ID (1~127)</span>
-              <input
-                type="number"
+              <NumericInput
                 className="ep-input mono-num"
                 min={1}
                 max={127}
+                step={1}
+                integer
                 value={newMotorId}
-                onChange={(e) => setNewMotorId(Math.max(1, Math.min(127, Number(e.target.value) || 1)))}
+                onValueChange={setNewMotorId}
               />
               <span>新 Master ID (hex)</span>
               <input
                 type="text"
                 className="ep-input mono-num"
                 value={newMasterHex}
-                onChange={(e) => setNewMasterHex(e.target.value)}
+                onChange={(e) => {
+                  setIdModalError('');
+                  setNewMasterHex(e.target.value);
+                }}
               />
             </div>
+            {idModalError && (
+              <div className="ep-notice error" style={{ margin: 0 }}>
+                {idModalError}
+              </div>
+            )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="ep-btn secondary" onClick={() => setShowIdModal(false)}>
                 取消
@@ -338,12 +376,18 @@ export const RegisterView: React.FC = () => {
                 type="button"
                 className="ep-btn"
                 onClick={() => {
-                  const mst = parseInt(newMasterHex.trim(), 16);
-                  if (Number.isFinite(mst) && mst >= 0 && mst <= 0x7fe) {
-                    postEngine({ type: 'changeMotorIds', newMotorId, newMasterId: mst });
-                    setShowIdModal(false);
-                    postEngine({ type: 'selectMotor', spec: null });
+                  const cleanHex = newMasterHex.trim().replace(/^0x/i, '');
+                  if (!/^[0-9a-fA-F]+$/.test(cleanHex)) {
+                    setIdModalError('Master ID 须为有效的十六进制数（如 0 或 12）');
+                    return;
                   }
+                  const mst = parseInt(cleanHex, 16);
+                  if (!Number.isFinite(mst) || mst < 0 || mst > 0x7fe) {
+                    setIdModalError('Master ID 范围应为 0x0 ~ 0x7FE');
+                    return;
+                  }
+                  postEngine({ type: 'changeMotorIds', newMotorId, newMasterId: mst });
+                  setShowIdModal(false);
                 }}
               >
                 确认写入并保存

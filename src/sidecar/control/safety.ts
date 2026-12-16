@@ -99,12 +99,12 @@ export class Supervisor {
     }
   }
 
-  filterOutput(now: number, out: number): number {
+  filterOutput(now: number, out: number, hasOutput = out !== 0.0): number {
     const L = this.limits;
     if (
       !this.tripped &&
       L.fbTimeout > 0 &&
-      out !== 0.0 &&
+      (out !== 0.0 || hasOutput) &&
       this.lastFbT !== null &&
       now - this.lastFbT > L.fbTimeout
     ) {

@@ -310,19 +310,23 @@ export class GdSimMotor {
   get fbId(): number { return GD_RX_BASE | (this.motorId << 8); }
 
   step(dt: number, _now?: number): void {
-    const errorP = this.cmd.p - this.plant.pos;
-    const errorV = this.cmd.v - this.plant.vel;
-    const demand = this.cmd.kp * errorP + this.cmd.kd * errorV + this.cmd.t;
-    this.plant.step(this.faultCode === 0 ? (this.directTorque ? this.torque : demand) : 0, dt);
+    const errorP = (this.cmd.p - this.plant.pos) / (2 * Math.PI);
+    const errorV = (this.cmd.v - this.plant.vel) / (2 * Math.PI);
+    const demand = Math.max(-100, Math.min(100, this.cmd.kp * errorP + this.cmd.kd * errorV + this.cmd.t));
+    const applied = this.faultCode === 0 ? (this.directTorque ? this.torque : demand) : 0;
+    if (!this.directTorque) {
+      this.torque = applied;
+    }
+    this.plant.step(applied, dt);
   }
 
   feedback(): Uint8Array {
     const data = new Uint8Array(8);
     const view = new DataView(data.buffer);
-    const wrappedPos = ((this.plant.pos / (2 * Math.PI)) * 10000) | 0;
+    const rawPos = Math.round((this.plant.pos / (2 * Math.PI)) * 10000);
     data[0] = GD_QUERY_STATUS;
     data[1] = this.faultCode;
-    view.setInt16(2, Math.max(-32768, Math.min(32767, wrappedPos)), true);
+    view.setInt16(2, rawPos, true);
     view.setInt16(4, Math.round(Math.max(-32768, Math.min(32767, (this.plant.vel / (2 * Math.PI)) * 4000))), true);
     view.setInt16(6, Math.round(Math.max(-32768, Math.min(32767, this.torque * 100))), true);
     return data;
@@ -347,6 +351,7 @@ export class GdSimMotor {
         this.directTorque = true;
       } else if (data[0] === 0x03 && data[1] === 0x03 && data[2] === 0x03) {
         this.plant.pos = 0;
+        this.cmd.p = 0;
       }
       return [];
     }

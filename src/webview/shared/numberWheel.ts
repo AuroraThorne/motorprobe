@@ -34,6 +34,7 @@ export function installNumberWheel(): () => void {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
     setter?.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new CustomEvent('number-wheel-input', { bubbles: true }));
   };
 
   document.addEventListener('wheel', onWheel, { capture: true, passive: false });

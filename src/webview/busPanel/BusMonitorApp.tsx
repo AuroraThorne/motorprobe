@@ -9,6 +9,7 @@ import {
   useClientStore,
 } from '../shared/clientStore';
 import { PillSwitch } from '../shared/NoticeBanner';
+import { NumericInput } from '../shared/NumericInput';
 import { postEngine, postToHost } from '../shared/vscodeApi';
 
 export const BusMonitorApp: React.FC = () => {
@@ -58,7 +59,10 @@ export const BusMonitorApp: React.FC = () => {
         hidePeriodic &&
         (f.note === 'MIT控制' ||
           f.note === '查询状态' ||
+          f.note === 'GD MIT 控制' ||
+          f.note === 'GD 状态查询' ||
           f.note.startsWith('下发电流') ||
+          f.note.startsWith('下发扭矩:') ||
           f.note.startsWith('位置:'))
       ) {
         return false;
@@ -171,9 +175,17 @@ export const BusMonitorApp: React.FC = () => {
   const isRtr = frameMode === 'std_rtr' || frameMode === 'ext_rtr';
   const isExt = frameMode === 'ext' || frameMode === 'ext_rtr';
 
+  const parseHexId = (raw: string): number | null => {
+    const clean = raw.trim().replace(/^0x/i, '');
+    if (!/^[0-9a-fA-F]+$/.test(clean)) return null;
+    const cid = parseInt(clean, 16);
+    const maxId = isExt ? 0x1fffffff : 0x7ff;
+    return Number.isFinite(cid) && cid >= 0 && cid <= maxId ? cid : null;
+  };
+
   const sendManual = (): void => {
-    const cid = parseInt(txIdHex.trim(), 16);
-    if (!Number.isFinite(cid)) return;
+    const cid = parseHexId(txIdHex);
+    if (cid === null) return;
     postEngine({
       type: 'sendRaw',
       canId: cid,
@@ -189,8 +201,8 @@ export const BusMonitorApp: React.FC = () => {
       postEngine({ type: 'stopRawPeriodic' });
       return;
     }
-    const cid = parseInt(txIdHex.trim(), 16);
-    if (!Number.isFinite(cid)) return;
+    const cid = parseHexId(txIdHex);
+    if (cid === null) return;
     postEngine({
       type: 'startRawPeriodic',
       canId: cid,
@@ -228,7 +240,9 @@ export const BusMonitorApp: React.FC = () => {
             总线负载：{busLoadPct !== null ? `${busLoadPct.toFixed(1)}%` : '—'}
           </span>
           <span className="ep-tag mono-num">
-            反馈帧率 0x{(state?.driver?.fbId ?? 0x202).toString(16).toUpperCase().padStart(3, '0')}：{feedbackFps} FPS
+            {state?.driver
+              ? `反馈帧率 0x${state.driver.fbId.toString(16).toUpperCase().padStart(3, '0')}：${feedbackFps} FPS`
+              : '反馈帧率：—'}
           </span>
         </div>
       </div>
@@ -310,15 +324,15 @@ export const BusMonitorApp: React.FC = () => {
                     className="bus-row"
                   >
                     <span>{getFrameRelativeTime(f.t).toFixed(4)}</span>
-                    <span>{state?.busName || '—'}</span>
+                    <span title={state?.busName || '—'}>{state?.busName || '—'}</span>
                     <span className={f.tx ? 'bus-tx' : 'bus-rx'}>
                       {f.tx ? 'TX' : 'RX'}
                       {f.rtr ? '/R' : ''}
                     </span>
                     <span>{idTxt}</span>
                     <span>{f.dlc}</span>
-                    <span>{f.rtr ? 'RTR' : f.dataHex}</span>
-                    <span style={{ color: 'var(--vscode-descriptionForeground)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    <span title={f.rtr ? 'RTR' : f.dataHex}>{f.rtr ? 'RTR' : f.dataHex}</span>
+                    <span title={f.note} style={{ color: 'var(--vscode-descriptionForeground)' }}>
                       {f.note}
                     </span>
                   </div>
@@ -352,14 +366,16 @@ export const BusMonitorApp: React.FC = () => {
             {isRtr ? (
               <>
                 <span>DLC</span>
-                <input
-                  type="number"
+                <NumericInput
                   className="ep-input mono-num"
                   style={{ width: 48 }}
                   min={0}
                   max={8}
+                  step={1}
+                  integer
+                  disabled={Boolean(state?.rawPeriodicActive)}
                   value={rtrDlc}
-                  onChange={(e) => setRtrDlc(Math.max(0, Math.min(8, Number(e.target.value) || 0)))}
+                  onValueChange={setRtrDlc}
                 />
               </>
             ) : (
@@ -385,15 +401,16 @@ export const BusMonitorApp: React.FC = () => {
               发送单帧
             </button>
             <span style={{ marginLeft: 6 }}>周期</span>
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
               style={{ width: 62 }}
-              min={0.5}
+              min={0.1}
               max={2000}
-              step={1}
+              step="any"
+              data-wheel-step={1}
+              disabled={Boolean(state?.rawPeriodicActive)}
               value={periodicHz}
-              onChange={(e) => setPeriodicHz(Math.max(0.1, Number(e.target.value) || 10))}
+              onValueChange={setPeriodicHz}
             />
             <span>Hz</span>
             <button
@@ -412,9 +429,9 @@ export const BusMonitorApp: React.FC = () => {
             <span className="mono-num" style={{ fontSize: 12 }}>
               {lat
                 ? `样本 n=${lat.n}  |  P50 ${(lat.p50 * 1000).toFixed(2)} ms  |  P95 ${(lat.p95 * 1000).toFixed(2)} ms  |  P99 ${(lat.p99 * 1000).toFixed(2)} ms  |  Max ${(lat.max * 1000).toFixed(2)} ms`
-                : state?.driver && !state.driver.caps.enableCmd
+                : state?.driver?.protocol === 'dji'
                   ? '大疆电调采用 1 kHz 主动广播反馈，无问答往返延迟'
-                  : '暂无往返延迟样本（选择达妙/HM 电机并打开查询/控制后自动采集）'}
+                  : '暂无往返延迟样本（选择达妙/HM 或高擎 GD 电机并打开查询/控制后自动采集）'}
             </span>
             <button
               type="button"

@@ -20,6 +20,23 @@ export function nonNegativeTimeRange(min: number, max: number): [number, number]
   return [safeMin, rawMax <= 0 || rawMin < 0 ? safeMin + span : Math.max(safeMin + 1e-4, rawMax)];
 }
 
+export function autoBounds(arrs: Array<ArrayLike<number | null | undefined>>): [number, number] | null {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const array of arrs) {
+    for (let i = 0; i < array.length; i += 1) {
+      const value = array[i];
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        if (value < lo) lo = value;
+        if (value > hi) hi = value;
+      }
+    }
+  }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+  const pad = hi === lo ? Math.max(Math.abs(hi) * 0.15, 1) : (hi - lo) * 0.1;
+  return [lo - pad, hi + pad];
+}
+
 function normalizeWeights(raw: unknown, count: number): number[] {
   if (!Array.isArray(raw) || raw.length !== count) {
     return new Array<number>(count).fill(1);

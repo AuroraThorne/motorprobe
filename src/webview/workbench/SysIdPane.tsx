@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ExciteConfig, ExciteKind, PidSuggestion } from '../../shared/protocol';
 import { setWorkbenchMode, useClientStore } from '../shared/clientStore';
+import { NumericInput } from '../shared/NumericInput';
 import { postEngine, postToHost } from '../shared/vscodeApi';
 
 function optionalBandwidth(text: string): number | null {
@@ -32,13 +33,22 @@ export const SysIdInspector: React.FC = () => {
   const [pmDeg, setPmDeg] = useState(55);
   const [velBwHz, setVelBwHz] = useState<string>('');
   const [singlePosBwHz, setSinglePosBwHz] = useState<string>('');
+  const [velBwEdited, setVelBwEdited] = useState(false);
+  const [posBwEdited, setPosBwEdited] = useState(false);
   const [startRatioPct, setStartRatioPct] = useState(50);
 
   const drv = state?.driver ?? null;
   const running = Boolean(state?.running && state?.runKind === 'excite');
 
+  useEffect(() => {
+    setVelBwEdited(false);
+    setPosBwEdited(false);
+    setVelBwHz('');
+    setSinglePosBwHz('');
+  }, [drv?.title]);
+
   const estSeconds = useMemo(() => {
-    if (kind === 'step') return 0.3 + stepOn + 0.5;
+    if (kind === 'step') return 0.05 + stepOn + 0.5;
     if (kind !== 'stepsine') return duration;
     let total = 0;
     for (let i = 0; i < nFreq; i++) {
@@ -53,16 +63,6 @@ export const SysIdInspector: React.FC = () => {
     if (running) {
       postEngine({ type: 'stopRun' });
       return;
-    }
-    // Auto-raise output safety limit if needed (within motor protocol limit)
-    if (state?.safetyLimits && drv && amp > state.safetyLimits.outMax) {
-      postEngine({
-        type: 'setSafetyLimits',
-        limits: {
-          ...state.safetyLimits,
-          outMax: Math.min(drv.outMax, Math.max(state.safetyLimits.outMax, amp * 1.2)),
-        },
-      });
     }
     const cfg: ExciteConfig = {
       kind,
@@ -83,8 +83,8 @@ export const SysIdInspector: React.FC = () => {
       type: 'startExciteRun',
       cfg,
       pmDeg,
-      velBwHz: optionalBandwidth(velBwHz),
-      singlePosBwHz: optionalBandwidth(singlePosBwHz),
+      velBwHz: velBwEdited ? optionalBandwidth(velBwHz) : null,
+      singlePosBwHz: posBwEdited ? optionalBandwidth(singlePosBwHz) : null,
       startRatio: startRatioPct / 100,
     });
   };
@@ -133,10 +133,13 @@ export const SysIdInspector: React.FC = () => {
 
   useEffect(() => {
     if (!sugg) return;
-    // Seed empty fields only; a later calculation must not overwrite the user's target.
-    setVelBwHz((value) => value || displayGain(sugg.velBw));
-    setSinglePosBwHz((value) => value || displayGain(sugg.singlePosBw));
-  }, [sugg]);
+    if (!velBwEdited) {
+      setVelBwHz(displayGain(sugg.velBw));
+    }
+    if (!posBwEdited) {
+      setSinglePosBwHz(displayGain(sugg.singlePosBw));
+    }
+  }, [sugg, velBwEdited, posBwEdited]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -159,44 +162,49 @@ export const SysIdInspector: React.FC = () => {
         </select>
 
         <span>幅值 ({drv?.outUnit ?? 'Nm'})</span>
-        <input
-          type="number"
+        <NumericInput
           className="ep-input mono-num"
-          step={0.1}
-          min={0.05}
+          step="any"
+          data-wheel-step={0.1}
+          min={0.01}
           value={amp}
-          onChange={(e) => setAmp(Math.max(0, Number(e.target.value) || 0))}
+          onValueChange={setAmp}
         />
 
         {kind === 'step' ? (
           <>
             <span>阶跃时长 (s)</span>
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
-              step={0.05}
+              step="any"
+              data-wheel-step={0.05}
+              min={0.02}
               value={stepOn}
-              onChange={(e) => setStepOn(Math.max(0.02, Number(e.target.value) || 0.3))}
+              onValueChange={setStepOn}
             />
           </>
         ) : (
           <>
             <span>频率范围 (Hz)</span>
             <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
-              <input
-                type="number"
+              <NumericInput
                 className="ep-input mono-num"
                 style={{ width: '50%' }}
+                step="any"
+                data-wheel-step={0.2}
+                min={0.05}
                 value={f0}
-                onChange={(e) => setF0(Math.max(0.05, Number(e.target.value) || 1))}
+                onValueChange={setF0}
               />
               <span>~</span>
-              <input
-                type="number"
+              <NumericInput
                 className="ep-input mono-num"
                 style={{ width: '50%' }}
+                step="any"
+                data-wheel-step={1}
+                min={f0 + 0.5}
                 value={f1}
-                onChange={(e) => setF1(Math.max(f0 + 0.5, Number(e.target.value) || 30))}
+                onValueChange={setF1}
               />
             </div>
 
@@ -204,35 +212,38 @@ export const SysIdInspector: React.FC = () => {
               <>
                 <span>频点数 / 周期</span>
                 <div style={{ display: 'flex', gap: 4 }}>
-                  <input
-                    type="number"
+                  <NumericInput
                     className="ep-input mono-num"
                     style={{ width: '50%' }}
                     min={3}
                     max={40}
+                    step={1}
+                    integer
                     value={nFreq}
-                    onChange={(e) => setNFreq(Math.max(3, Number(e.target.value) || 15))}
+                    onValueChange={setNFreq}
                   />
-                  <input
-                    type="number"
+                  <NumericInput
                     className="ep-input mono-num"
                     style={{ width: '50%' }}
                     min={2}
                     max={30}
+                    step={1}
+                    integer
                     value={cycles}
-                    onChange={(e) => setCycles(Math.max(2, Number(e.target.value) || 5))}
+                    onValueChange={setCycles}
                   />
                 </div>
               </>
             ) : (
               <>
                 <span>总时长 (s)</span>
-                <input
-                  type="number"
+                <NumericInput
                   className="ep-input mono-num"
-                  step={0.5}
+                  step="any"
+                  data-wheel-step={0.5}
+                  min={1}
                   value={duration}
-                  onChange={(e) => setDuration(Math.max(1, Number(e.target.value) || 5))}
+                  onValueChange={setDuration}
                 />
               </>
             )}
@@ -287,17 +298,33 @@ export const SysIdInspector: React.FC = () => {
       {/* Controller Bandwidth / Phase Margin Synthesis */}
       <div className="sub-heading">
         <span>控制器相位裕度整定</span>
+        {sugg && (velBwEdited || posBwEdited) && (
+          <button
+            type="button"
+            className="ep-btn ghost mini compact-pill"
+            style={{ marginLeft: 'auto' }}
+            disabled={running}
+            onClick={() => {
+              setVelBwEdited(false);
+              setPosBwEdited(false);
+              setVelBwHz('');
+              setSinglePosBwHz('');
+              triggerRecompute(pmDeg, '', '', startRatioPct);
+            }}
+          >
+            恢复建议值
+          </button>
+        )}
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: '98px 1fr', gap: 5, alignItems: 'center' }}>
         <span>目标相位裕度 (°)</span>
-        <input
-          type="number"
+        <NumericInput
           className="ep-input mono-num"
-          min={30}
-          max={80}
+          min={25}
+          max={85}
+          step={1}
           value={pmDeg}
-          onChange={(e) => {
-            const v = Math.max(25, Math.min(85, Number(e.target.value) || 55));
+          onValueChange={(v) => {
             setPmDeg(v);
             triggerRecompute(v, velBwHz, singlePosBwHz, startRatioPct);
           }}
@@ -310,11 +337,13 @@ export const SysIdInspector: React.FC = () => {
           step="any"
           aria-label="期望速度带宽 (Hz)"
           data-wheel-step={0.1}
-          placeholder="辨识完成后自动填入建议值"
+          placeholder="自动"
           value={velBwHz}
           onChange={(e) => {
-            setVelBwHz(e.target.value);
-            triggerRecompute(pmDeg, e.target.value, singlePosBwHz, startRatioPct);
+            const next = e.target.value;
+            setVelBwEdited(next.trim() !== '');
+            setVelBwHz(next);
+            triggerRecompute(pmDeg, next, posBwEdited ? singlePosBwHz : '', startRatioPct);
           }}
         />
         <span>单环位置带宽(Hz)</span>
@@ -325,23 +354,24 @@ export const SysIdInspector: React.FC = () => {
           step="any"
           aria-label="单环位置带宽 (Hz)"
           data-wheel-step={0.1}
-          placeholder="辨识完成后自动填入建议值"
+          placeholder="自动"
           value={singlePosBwHz}
           onChange={(e) => {
-            setSinglePosBwHz(e.target.value);
-            triggerRecompute(pmDeg, velBwHz, e.target.value, startRatioPct);
+            const next = e.target.value;
+            setPosBwEdited(next.trim() !== '');
+            setSinglePosBwHz(next);
+            triggerRecompute(pmDeg, velBwEdited ? velBwHz : '', next, startRatioPct);
           }}
         />
         <span>安全起步比例(%)</span>
-        <input
-          type="number"
+        <NumericInput
           className="ep-input mono-num"
           min={10}
           max={100}
           step={5}
+          integer
           value={startRatioPct}
-          onChange={(e) => {
-            const r = Math.max(10, Math.min(100, Number(e.target.value) || 50));
+          onValueChange={(r) => {
             setStartRatioPct(r);
             triggerRecompute(pmDeg, velBwHz, singlePosBwHz, r);
           }}
@@ -349,50 +379,18 @@ export const SysIdInspector: React.FC = () => {
       </div>
 
       {sugg && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-          <div className="ep-notice">
-            建议带宽已填入；修改带宽、相位裕度或起步比例，会实时重新计算 PID 和闭环预测。
-          </div>
-          <button
-            type="button"
-            className="ep-btn secondary mini"
-            disabled={running}
-            onClick={() => {
-              setVelBwHz('');
-              setSinglePosBwHz('');
-              triggerRecompute(pmDeg, '', '', startRatioPct);
-            }}
-          >
-            恢复建议带宽
-          </button>
-        </div>
-      )}
-
-      {!sugg && (
-        <div className="ep-notice">
-          完成一次辨识后，自动填入速度环与单环位置的建议带宽；可以修改带宽并实时重新计算 PID。
-        </div>
-      )}
-
-      {sugg && (
         <div className="sysid-results">
           <div className="sub-heading" style={{ marginTop: 0 }}>
-            <span>辨识参数</span>
-            <span className="ep-tag">结果实时更新</span>
+            <span>传递函数与整定建议</span>
+            <span className="ep-tag mono-num" style={{ marginLeft: 'auto' }}>
+              PM {sugg.phaseMargin.toFixed(0)}° · 起步 {Math.round(sugg.startRatio * 100)}%
+            </span>
           </div>
           {model && (
-            <>
-              <div className="chip-stats">
-                <div className="chip-stat"><span className="chip-k">等效惯量 J</span><span className="chip-v mono-num">{displayGain(model.J)}</span></div>
-                <div className="chip-stat"><span className="chip-k">粘滞阻尼 b</span><span className="chip-v mono-num">{displayGain(model.b)}</span></div>
-                <div className="chip-stat"><span className="chip-k">库仑摩擦 Fc</span><span className="chip-v mono-num">{displayGain(model.Fc)} {model.unit}</span></div>
-                <div className="chip-stat"><span className="chip-k">等效延迟 Td</span><span className="chip-v mono-num">{(model.Td * 1000).toFixed(2)} ms</span></div>
-              </div>
-              <div className="sysid-transfer-grid">
-                <div><strong>速度传递函数</strong><span className="mono-num">Gv(s) = e<sup>−Td·s</sup> / (J·s + b)</span><small>(rad/s)/{model.unit}</small></div>
-                <div><strong>位置传递函数</strong><span className="mono-num">Gp(s) = e<sup>−Td·s</sup> / [s·(J·s + b)]</span><small>rad/{model.unit}</small></div>
-              </div>
-            </>
+            <div className="sysid-transfer-grid">
+              <div><strong>速度传递函数</strong><span className="mono-num">Gv(s) = e<sup>−Td·s</sup> / (J·s + b)</span><small>(rad/s)/{model.unit}</small></div>
+              <div><strong>位置传递函数</strong><span className="mono-num">Gp(s) = e<sup>−Td·s</sup> / [s·(J·s + b)]</span><small>rad/{model.unit}</small></div>
+            </div>
           )}
 
           <div className="sub-heading"><span>推荐速度环 PI</span></div>
@@ -419,14 +417,13 @@ export const SysIdInspector: React.FC = () => {
             <div className="chip-stat"><span className="chip-k">Kd</span><span className="chip-v mono-num">{displayGain(sugg.posKd * sugg.startRatio)}</span></div>
           </div>
 
-          <div className={`ep-notice ${!bode || (velCoherence ?? 0) < 0.5 ? 'warning' : 'success'}`}>
-            {kind === 'step'
-              ? '阶跃辨识不生成波特频点。'
-              : bode
-                ? `频响点 ${bode.f.length} 个 · 电流/扭矩→速度相干度 ${(velCoherence ?? 0).toFixed(2)} · →位置相干度 ${(posCoherence ?? 0).toFixed(2)}`
-                : '频响点不足，波特图暂不可用；请延长激励时间或降低起始频率。'}
-          </div>
-          <div className="ep-notice">{sugg.note}</div>
+          {kind !== 'step' && (
+            <div className={`ep-notice ${!bode || (velCoherence ?? 0) < 0.5 ? 'warning' : 'success'}`}>
+              {bode
+                ? `频响 ${bode.f.length} 点 · 速度相干 ${(velCoherence ?? 0).toFixed(2)} · 位置相干 ${(posCoherence ?? 0).toFixed(2)}`
+                : '频响点不足（请延长激励或降低起始频率）'}
+            </div>
+          )}
           <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
             <button
               type="button"

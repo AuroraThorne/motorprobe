@@ -4,6 +4,7 @@ import { BodeData, ModelFit, PredictedClosedLoop } from '../../shared/protocol';
 import { formatFrequencyTick, plotValues } from './plotValues';
 import {
   attachPlotInteractions,
+  autoBounds,
   ChartRowSplitter,
   formatAxisTick,
   nonNegativeTimeRange,
@@ -23,23 +24,6 @@ interface BodePlotProps {
   running?: boolean;
   resetZoomToken?: number;
   equalizeToken?: number;
-}
-
-function autoBounds(arrs: Array<ArrayLike<number | null | undefined>>): [number, number] | null {
-  let lo = Infinity;
-  let hi = -Infinity;
-  for (const a of arrs) {
-    for (let i = 0; i < a.length; i++) {
-      const v = a[i];
-      if (typeof v === 'number' && Number.isFinite(v)) {
-        if (v < lo) lo = v;
-        if (v > hi) hi = v;
-      }
-    }
-  }
-  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
-  const pad = hi === lo ? Math.max(Math.abs(hi) * 0.15, 1) : (hi - lo) * 0.1;
-  return [lo - pad, hi + pad];
 }
 
 export const BodePlot: React.FC<BodePlotProps> = ({
@@ -362,26 +346,29 @@ export const BodePlot: React.FC<BodePlotProps> = ({
               flexBasis: 0,
             }}
           >
-            <div ref={hostRefs[idx]} className="uplot-canvas-host" />
             {idx === 2 && (
-              <select
-                aria-label="时域反馈类型"
-                className="ep-select response-selector"
-                value={response}
-                onChange={(event) => setResponse(event.target.value as 'output' | 'velocity')}
-              >
-                <option value="output">{outputName}跟随 ({timeUUnit})</option>
-                <option value="velocity">速度响应 (rad/s)</option>
-              </select>
+              <div className="uplot-slot-bar">
+                <span>时域响应通道</span>
+                <select
+                  aria-label="时域反馈类型"
+                  className="ep-select response-selector"
+                  value={response}
+                  onChange={(event) => setResponse(event.target.value as 'output' | 'velocity')}
+                >
+                  <option value="output">{outputName}跟随 ({timeUUnit})</option>
+                  <option value="velocity">速度响应 (rad/s)</option>
+                </select>
+              </div>
             )}
+            <div ref={hostRefs[idx]} className="uplot-canvas-host" />
             {idx < 2 && (!bode || bode.f.length === 0) && (
-              <div className="chart-empty-overlay">{running ? '正在采集频响点，幅频 / 相频曲线随测试更新…' : '暂无有效频响点；请运行步进正弦、扫频或 PRBS 测试'}</div>
+              <div className="chart-empty-overlay">{running ? '采集频响点…' : '暂无频响点'}</div>
             )}
             {idx === 2 && timeT.length === 0 && (
-              <div className="chart-empty-overlay">测试开始后实时显示激励与反馈</div>
+              <div className="chart-empty-overlay">运行后显示时域曲线</div>
             )}
             {idx === 3 && !predicted && (
-              <div className="chart-empty-overlay">{running ? '测试结束并完成拟合后显示闭环预测' : '完成模型辨识后显示闭环带宽预测'}</div>
+              <div className="chart-empty-overlay">{running ? '拟合中…' : '辨识后显示闭环预测'}</div>
             )}
           </div>
         </React.Fragment>

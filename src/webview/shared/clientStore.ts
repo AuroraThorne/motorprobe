@@ -188,12 +188,14 @@ function handleEngineEvent(ev: EngineEvent): void {
       emitChange();
       break;
     case 'frames': {
-      const fpsId = store.state?.driver?.fbId ?? 0x202;
+      const drv = store.state?.driver;
+      const fpsId = drv?.fbId ?? -1;
+      const expectExt = drv?.protocol === 'gd';
       let latestT = 0;
       for (const f of ev.frames) {
         latestT = Math.max(latestT, f.t);
         bitWindow.push([f.t, f.bits]);
-        if (!f.tx && f.canId === fpsId) {
+        if (!f.tx && fpsId >= 0 && f.canId === fpsId && f.extended === expectExt) {
           fbTimeWindow.push(f.t);
         }
         rawFramesBuffer.push(f);

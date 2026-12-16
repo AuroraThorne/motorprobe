@@ -47,6 +47,8 @@ interface ConfigReq {
   frame: Uint8Array;
   tries: number;
   deadline: number;
+  replyMasterIds?: number[];
+  onSuccess?: () => void;
 }
 
 interface ScanJob {
@@ -114,7 +116,7 @@ export class Engine {
   private lastExciteRun: ExciteRun | null = null;
 
   private running = false;
-  private loopTimer: ReturnType<typeof setImmediate> | null = null;
+  private loopTimer: ReturnType<typeof setTimeout> | null = null;
   private timerEnabled = false;
   private nextTx = 0;
   private nextEmit = 0;
@@ -135,6 +137,9 @@ export class Engine {
   private latestSample: LatestSample | null = null;
   private sampleFlatBuf: number[] = [];
   private frameBatch: CanFrameDto[] = [];
+  private velHistory: Array<[number, number]> = [];
+  private velLastPos: number | null = null;
+  private velUnwrappedPos = 0.0;
 
   constructor(private readonly emit: (ev: EngineEvent) => void) {}
 
@@ -223,7 +228,7 @@ export class Engine {
       kind: 'sim',
       channel: 0,
       label: '演示台（虚拟电机，无需硬件）',
-      detail: 'HM9816G9 · DM-J8009P · M3508 · M2006 · GM6020',
+      detail: 'HM9816G9 · DM-J8009P · M3508 · M2006 · GM6020 · RM 6623 · GD 5036/6036',
     });
 
     this.emit({ type: 'channels', channels: items, pcanError: this.pcanError });
@@ -319,6 +324,7 @@ export class Engine {
           break;
         case 'setRateHz':
           this.rateHz = Math.max(10, Math.min(1000, cmd.rateHz));
+          this.emitState(nowSec());
           break;
         case 'setSending':
           this.sending = Boolean(cmd.sending);
@@ -328,6 +334,7 @@ export class Engine {
             this.sendAll(this.driver?.stopFrames() ?? []);
             this.notice('warning', 'control', '发送已关闭：目标已归零，电机仍处于使能状态');
           }
+          this.emitState(nowSec());
           break;
         case 'setMode':
           if (cmd.mode === 'mit' && !(this.driver && this.driver.caps.mit)) {
@@ -337,6 +344,7 @@ export class Engine {
           if (cmd.mode !== this.mode) {
             this.abortRun('切换控制模式');
             this.mode = cmd.mode;
+            this.emitState(nowSec());
           }
           break;
         case 'setTargetOut': {
@@ -345,6 +353,7 @@ export class Engine {
             break;
           }
           this.targetOut = nextOut;
+          this.emitState(nowSec());
           break;
         }
         case 'zeroOutput':
@@ -352,12 +361,14 @@ export class Engine {
           if (this.driver && this.active) {
             this.sendAll(this.driver.stopFrames());
           }
+          this.emitState(nowSec());
           break;
         case 'setTargetMit':
           if (this.safety.tripped && (cmd.cmd.kp !== 0 || cmd.cmd.kd !== 0 || cmd.cmd.t !== 0)) {
             break;
           }
           this.targetMit = { ...cmd.cmd };
+          this.emitState(nowSec());
           break;
         case 'enable':
           this.doEnable();
@@ -381,9 +392,11 @@ export class Engine {
           break;
         case 'setSafetyLimits':
           this.safety.limits = { ...cmd.limits };
+          this.emitState(nowSec());
           break;
         case 'zeroSafetyPosition':
           this.safety.zeroPosition();
+          this.emitState(nowSec());
           break;
         case 'clearError':
           if (this.driver) {
@@ -422,9 +435,7 @@ export class Engine {
           this.doSaveRegs();
           break;
         case 'changeMotorIds':
-          this.doWriteReg(0x07, cmd.newMasterId);
-          this.doWriteReg(0x08, cmd.newMotorId);
-          this.doSaveRegs();
+          this.doChangeMotorIds(cmd.newMotorId, cmd.newMasterId);
           break;
         case 'startExciteRun':
           this.exciteSuggestOpts = {
@@ -476,6 +487,7 @@ export class Engine {
           break;
         case 'setLogEnabled':
           this.logEnabled = Boolean(cmd.enabled);
+          this.emitState(nowSec());
           break;
         case 'clearLatencies':
           this.latencies.length = 0;
@@ -525,6 +537,9 @@ export class Engine {
     this.reqs = [];
     this.pending = null;
     this.latencies.length = 0;
+    this.velHistory = [];
+    this.velLastPos = null;
+    this.velUnwrappedPos = 0.0;
     this.safety.mt.reset();
     if (driver) {
       this.safety.setWrapSpan(driver.wrapSpan);
@@ -532,7 +547,7 @@ export class Engine {
         this.mode = 'current';
       }
       this.sending = true;
-      if (driver instanceof DmDriver) {
+      if (driver instanceof DmDriver && driver.caps.registers) {
         driver.invalidateLimits();
         this.queueLimitReads();
       }
@@ -544,7 +559,7 @@ export class Engine {
   }
 
   private queueLimitReads(): void {
-    if (!this.driver) return;
+    if (!this.driver || !this.driver.caps.registers) return;
     this.limVals.clear();
     this.reqs = this.reqs.filter((r) => !(LIMIT_RIDS as readonly number[]).includes(r.rid));
     for (const rid of LIMIT_RIDS) {
@@ -561,6 +576,10 @@ export class Engine {
 
   private doReloadLimits(): void {
     if (!(this.driver instanceof DmDriver)) return;
+    if (!this.driver.caps.registers) {
+      this.notice('info', 'regs', '当前型号不支持通过 CAN 读取量程，使用默认量程');
+      return;
+    }
     if (this.configBlocked()) {
       this.notice('warning', 'regs', '不能重读量程：' + BLOCK_TIP);
       return;
@@ -644,7 +663,13 @@ export class Engine {
     } else {
       this.swEn = false;
       this.sendAll(d.stopFrames());
-      this.notice('info', 'control', '已停止输出（已发零电流）');
+      const disableFr = d.disableFrames();
+      if (disableFr.length > 0) {
+        this.sendAll(disableFr);
+        this.notice('info', 'control', '已停止输出（已发零扭矩与自由停转）');
+      } else {
+        this.notice('info', 'control', `已停止输出（已发零${d.outName}）`);
+      }
     }
     this.emitState(nowSec());
   }
@@ -804,7 +829,7 @@ export class Engine {
   }
 
   doReadReg(rid: number): void {
-    if (!this.isDm() || !this.driver) return;
+    if (!this.isDm() || !this.driver || !this.driver.caps.registers) return;
     if (this.reqs.some((r) => r.kind === 'read' && r.rid === rid)) return;
     const reg = P.REG_BY_RID.get(rid);
     this.reqs.push({
@@ -818,7 +843,7 @@ export class Engine {
   }
 
   doWriteReg(rid: number, value: number): void {
-    if (!this.isDm() || !this.driver) return;
+    if (!this.isDm() || !this.driver || !this.driver.caps.registers) return;
     const reg = P.REG_BY_RID.get(rid);
     const typ = reg?.typ ?? 'u';
     if (reg?.ro) {
@@ -838,7 +863,7 @@ export class Engine {
   }
 
   doSaveRegs(): void {
-    if (!this.isDm() || !this.driver) return;
+    if (!this.isDm() || !this.driver || !this.driver.caps.registers) return;
     if (this.configBlocked()) {
       this.emit({
         type: 'regResult',
@@ -859,6 +884,59 @@ export class Engine {
     });
   }
 
+  doChangeMotorIds(newMotorId: number, newMasterId: number): void {
+    if (!this.isDm() || !this.driver || !this.driver.caps.registers) return;
+    if (this.configBlocked()) {
+      this.notice('warning', 'regs', '修改 ID 仅在失能模式下可用：' + BLOCK_TIP);
+      return;
+    }
+    const oldDrv = this.driver as DmDriver;
+    const oldMotorId = oldDrv.motorId;
+    const oldMasterId = oldDrv.masterId;
+    const masterChoices = oldMasterId === newMasterId ? [oldMasterId] : [oldMasterId, newMasterId];
+    this.reqs.push(
+      {
+        kind: 'write',
+        rid: 0x07,
+        typ: 'u',
+        frame: P.writeRegFrame(oldMotorId, 0x07, 'u', newMasterId),
+        tries: 0,
+        deadline: 0,
+        replyMasterIds: masterChoices,
+      },
+      {
+        kind: 'write',
+        rid: 0x08,
+        typ: 'u',
+        frame: P.writeRegFrame(oldMotorId, 0x08, 'u', newMotorId),
+        tries: 0,
+        deadline: 0,
+        replyMasterIds: masterChoices,
+      },
+      {
+        kind: 'save',
+        rid: 0,
+        typ: 'u',
+        frame: P.saveFrame(newMotorId),
+        tries: 0,
+        deadline: 0,
+        replyMasterIds: masterChoices,
+        onSuccess: () => {
+          const nextDrv = makeDriver('dm', oldDrv.model, newMotorId, newMasterId) as DmDriver;
+          if (oldDrv.ready) {
+            nextDrv.setLimits(oldDrv.lim.pMax, oldDrv.lim.vMax, oldDrv.lim.tMax);
+          }
+          this.doSetDriver(nextDrv);
+          this.notice(
+            'success',
+            'regs',
+            `已写入新 ID=${newMotorId}、Master=0x${newMasterId.toString(16).toUpperCase()} 并保存到 Flash`,
+          );
+        },
+      },
+    );
+  }
+
   private finishReq(d: Uint8Array): void {
     const p = this.pending;
     if (!p) return;
@@ -866,10 +944,11 @@ export class Engine {
     const rep = P.parseConfigReply(d);
     if (!rep) return;
     const val = p.kind === 'save' ? true : P.decodeValue(p.typ, rep.raw4);
-    if (p.kind === 'read' && (LIMIT_RIDS as readonly number[]).includes(p.rid) && typeof val === 'number') {
+    if ((p.kind === 'read' || p.kind === 'write') && (LIMIT_RIDS as readonly number[]).includes(p.rid) && typeof val === 'number') {
       this.onLimitValue(p.rid, val);
     }
     this.emit({ type: 'regResult', kind: p.kind, rid: p.rid, value: val, error: '' });
+    p.onSuccess?.();
   }
 
   private serviceConfig(now: number): void {
@@ -1213,10 +1292,65 @@ export class Engine {
     });
   }
 
+  /**
+   * Estimates velocity via a 20 ms linear regression window (requiring >= 4 ms span)
+   * for encoders without an RPM field (e.g. RM 6623) so batched RX frames cannot spike.
+   */
+  private estimateVelocity(t: number, pos: number, span: number): number {
+    if (this.velLastPos === null) {
+      this.velUnwrappedPos = pos;
+    } else {
+      let delta = pos - this.velLastPos;
+      if (delta > span / 2) delta -= span;
+      else if (delta < -span / 2) delta += span;
+      this.velUnwrappedPos += delta;
+    }
+    this.velLastPos = pos;
+
+    if (this.velHistory.length > 0 && t <= this.velHistory[this.velHistory.length - 1][0]) {
+      return Number.NaN;
+    }
+    this.velHistory.push([t, this.velUnwrappedPos]);
+    while (this.velHistory.length > 2 && t - this.velHistory[0][0] > 0.05) {
+      this.velHistory.shift();
+    }
+
+    const older = this.velHistory.filter(([pt]) => t - pt >= 0.004);
+    if (older.length === 0) return Number.NaN;
+    const t0 = older[older.length - 1][0];
+    const points = this.velHistory.filter(([pt]) => pt <= t0 && t - pt <= 0.02);
+    if (points.length < 2) return Number.NaN;
+
+    let sumT = 0;
+    let sumP = 0;
+    for (const [pt, pp] of points) {
+      sumT += pt;
+      sumP += pp;
+    }
+    const meanT = sumT / points.length;
+    const meanP = sumP / points.length;
+    let den = 0;
+    let num = 0;
+    for (const [pt, pp] of points) {
+      const dt = pt - meanT;
+      den += dt * dt;
+      num += dt * (pp - meanP);
+    }
+    if (den <= 1e-12) return Number.NaN;
+    const vel = num / den;
+    return Number.isFinite(vel) ? vel : Number.NaN;
+  }
+
   private onRx(f: Frame): void {
     const d = f.data;
     const p = this.pending;
-    if (p && this.isDm() && this.driver && f.canId === this.driver.masterId && P.matchesRequest(d, p.frame)) {
+    if (
+      p &&
+      this.isDm() &&
+      this.driver &&
+      (p.replyMasterIds ? p.replyMasterIds.includes(f.canId) : f.canId === this.driver.masterId) &&
+      P.matchesRequest(d, p.frame)
+    ) {
       this.finishReq(d);
       return;
     }
@@ -1228,8 +1362,11 @@ export class Engine {
     if (!drv || f.extended !== drv.extended || !drv.accepts(f.canId, d)) return;
     const fb = drv.parse(f.canId, d, f.t);
     if (!fb) return;
+    if (Number.isNaN(fb.vel)) {
+      fb.vel = this.estimateVelocity(f.t, fb.pos, Math.max(drv.wrapSpan, 1e-9));
+    }
 
-    if (this.txT !== null && drv.caps.enableCmd) {
+    if (this.txT !== null && drv.protocol !== 'dji') {
       const lat = f.t - this.txT;
       if (lat >= 0) {
         if (this.latencies.length >= 5000) this.latencies.shift();
@@ -1240,7 +1377,9 @@ export class Engine {
     if (drv.caps.statusCode) {
       if (this.motorCode !== -1 && drv.isFault(fb.code)) {
         this.safety.trip(`电机报告 ${drv.codeText(fb.code)}`);
-        this.notice('error', 'control', `电机报告 ${drv.codeText(fb.code)}`);
+        if (this.motorCode !== fb.code) {
+          this.notice('error', 'control', `电机报告 ${drv.codeText(fb.code)}`);
+        }
       }
       if (fb.enabled === false && this.runObj !== null) {
         this.abortRun('电机已退出使能');
@@ -1342,7 +1481,8 @@ export class Engine {
         fr = d.outputFrames(out);
       } else if (this.mode === 'mit' && d.caps.mit) {
         const cmd = this.targetMit;
-        const tFiltered = this.safety.filterOutput(now, cmd.t);
+        const hasCommand = cmd.kp !== 0 || cmd.kd !== 0 || cmd.t !== 0;
+        const tFiltered = this.safety.filterOutput(now, cmd.t, hasCommand);
         const L = this.lim;
         const mit: MitCommand = {
           p: P.clamp(cmd.p, L.pMin, L.pMax),
@@ -1402,13 +1542,13 @@ export class Engine {
   private scheduleIteration(): void {
     if (!this.running) return;
     const step = (): void => {
+      this.loopTimer = null;
       if (!this.running) return;
       this.stepOnce();
       if (!this.running) return;
-      // Use sub-ms sleep via Atomics.wait when idle between 1kHz ticks without starving IPC
-      setTimeout(step, 0);
+      this.loopTimer = setTimeout(step, 0);
     };
-    setTimeout(step, 0);
+    this.loopTimer = setTimeout(step, 0);
   }
 
   stepOnce(): void {
@@ -1485,7 +1625,7 @@ export class Engine {
     }
     this.running = false;
     if (this.loopTimer) {
-      clearImmediate(this.loopTimer);
+      clearTimeout(this.loopTimer);
       this.loopTimer = null;
     }
     if (this.timerEnabled) {
@@ -1543,6 +1683,8 @@ export class Engine {
       tripped: this.safety.tripped,
       tripReason: this.safety.reason,
       safetyLimits: { ...this.safety.limits },
+      targetOut: this.targetOut,
+      targetMit: { ...this.targetMit },
       posMt: this.safety.pos,
       latency: this.latencyStats(),
       rawPeriodicActive: this.rawPeriodic !== null,

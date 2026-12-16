@@ -6,6 +6,7 @@ import { buildLoopReferencePreview } from './loopPreview';
 import { plotValues } from './plotValues';
 import {
   attachPlotInteractions,
+  autoBounds,
   ChartRowSplitter,
   formatAxisTick,
   nonNegativeTimeRange,
@@ -252,11 +253,11 @@ export const ClosedLoopPlot: React.FC<ClosedLoopPlotProps> = ({
           <div className="uplot-slot" style={{ flexGrow: weights[idx] ?? 1, flexShrink: 1, flexBasis: 0 }}>
             <div ref={hostRefs[idx]} className="uplot-canvas-host" />
             {idx === 0 && !displayed && preview && (
-              <div className="loop-preview-label">目标轨迹预览 · 修改左侧参数即时更新</div>
+              <div className="loop-preview-label">目标轨迹预览</div>
             )}
             {idx > 0 && !hasOutputRecord && (
               <div className="loop-chart-hint">
-                {running ? '等待反馈样本…' : '开始闭环后显示实时输出曲线'}
+                {running ? '等待反馈…' : '开始闭环后显示曲线'}
               </div>
             )}
           </div>
@@ -265,20 +266,3 @@ export const ClosedLoopPlot: React.FC<ClosedLoopPlotProps> = ({
     </div>
   );
 };
-
-function autoBounds(arrs: Array<ArrayLike<number | null | undefined>>): [number, number] | null {
-  let lo = Infinity;
-  let hi = -Infinity;
-  for (const array of arrs) {
-    for (let i = 0; i < array.length; i += 1) {
-      const value = array[i];
-      if (typeof value === 'number' && Number.isFinite(value)) {
-        lo = Math.min(lo, value);
-        hi = Math.max(hi, value);
-      }
-    }
-  }
-  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
-  const padding = hi === lo ? Math.max(Math.abs(hi) * 0.15, 1) : (hi - lo) * 0.1;
-  return [lo - padding, hi + padding];
-}

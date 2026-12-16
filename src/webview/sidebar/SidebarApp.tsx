@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { tr } from '../../shared/i18n';
 import {
   BAUDRATE_KEYS,
@@ -13,21 +13,34 @@ import {
 } from '../../shared/protocol';
 import { useClientStore } from '../shared/clientStore';
 import { NoticeBanner, PillSwitch } from '../shared/NoticeBanner';
+import { NumericInput } from '../shared/NumericInput';
 import { loadSavedUiState, postEngine, postToHost, saveUiState } from '../shared/vscodeApi';
 import { WriteCard } from '../shared/WriteCard';
 
-const MANUAL_MODELS: Array<{ protocol: 'dm' | 'dji' | 'gd'; model: string }> = [
-  { protocol: 'dm', model: 'HM9816G9' },
-  { protocol: 'dm', model: 'DM-J8009P' },
-  { protocol: 'dm', model: '达妙/HM 通用' },
-  { protocol: 'dji', model: 'M3508 (C620)' },
-  { protocol: 'dji', model: 'M2006 (C610)' },
-  { protocol: 'dji', model: 'GM6020 (电流模式)' },
-  { protocol: 'dji', model: 'RM 6623' },
-  { protocol: 'gd', model: 'GD 5036-02-CNE' },
-  { protocol: 'gd', model: 'GD 5036（通用）' },
-  { protocol: 'gd', model: 'GD 6036（通用）' },
-  { protocol: 'gd', model: '高擎 GD（经典 CAN）' },
+declare const __APP_VERSION__: string | undefined;
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.1.3';
+
+function parseHexStrict(raw: string): number | null {
+  const s = raw.trim().replace(/^0x/i, '');
+  if (!/^[0-9a-fA-F]+$/.test(s)) return null;
+  return parseInt(s, 16);
+}
+
+const MANUAL_MODELS: Array<{ protocol: 'dm' | 'dji' | 'gd'; model: string; idMin: number; idMax: number }> = [
+  { protocol: 'dm', model: 'HM9816G9', idMin: 1, idMax: 127 },
+  { protocol: 'dm', model: 'DM-J8009P', idMin: 1, idMax: 127 },
+  { protocol: 'dm', model: 'DM-J4340-2EC', idMin: 1, idMax: 127 },
+  { protocol: 'dm', model: 'DM-J4310-2EC', idMin: 1, idMax: 127 },
+  { protocol: 'dm', model: 'DM-J6006-2EC', idMin: 1, idMax: 127 },
+  { protocol: 'dm', model: '达妙/HM 通用', idMin: 1, idMax: 127 },
+  { protocol: 'dji', model: 'M3508 (C620)', idMin: 1, idMax: 8 },
+  { protocol: 'dji', model: 'M2006 (C610)', idMin: 1, idMax: 8 },
+  { protocol: 'dji', model: 'GM6020 (电流模式)', idMin: 1, idMax: 7 },
+  { protocol: 'dji', model: 'RM 6623', idMin: 0, idMax: 7 },
+  { protocol: 'gd', model: 'GD 5036-02-CNE', idMin: 1, idMax: 126 },
+  { protocol: 'gd', model: 'GD 5036（通用）', idMin: 1, idMax: 126 },
+  { protocol: 'gd', model: 'GD 6036（通用）', idMin: 1, idMax: 126 },
+  { protocol: 'gd', model: '高擎 GD（经典 CAN）', idMin: 1, idMax: 126 },
 ];
 
 export const SidebarApp: React.FC = () => {
@@ -45,9 +58,7 @@ export const SidebarApp: React.FC = () => {
 
   // Target write state
   const [editOut, setEditOut] = useState(0);
-  const [appliedOut, setAppliedOut] = useState(0);
   const [editMit, setEditMit] = useState<MitCommand>({ ...ZERO_MIT });
-  const [appliedMit, setAppliedMit] = useState<MitCommand>({ ...ZERO_MIT });
 
   // Safety limits local state synced with backend
   const [safetyLim, setSafetyLim] = useState<SafetyLimits>({ ...DEFAULT_SAFETY_LIMITS });
@@ -65,7 +76,15 @@ export const SidebarApp: React.FC = () => {
     if (state?.safetyLimits) {
       setSafetyLim(state.safetyLimits);
     }
+  }, [state?.safetyLimits]);
+
+  useEffect(() => {
+    setEditOut(0);
+    setEditMit({ ...ZERO_MIT });
   }, [state?.driver?.title]);
+
+  const appliedOut = state?.targetOut ?? 0;
+  const appliedMit = state?.targetMit ?? ZERO_MIT;
 
   const connected = Boolean(state?.connected);
   const drv = state?.driver ?? null;
@@ -73,6 +92,17 @@ export const SidebarApp: React.FC = () => {
   const tripped = Boolean(state?.tripped);
   const smp = state?.latestSample ?? null;
   const selectedChannel = channels.find((c) => c.id === selectedChannelId) ?? channels[0];
+
+  const prevActiveRef = useRef(active);
+  const prevTrippedRef = useRef(tripped);
+  useEffect(() => {
+    if ((prevActiveRef.current && !active) || (!prevTrippedRef.current && tripped)) {
+      setEditOut(0);
+      setEditMit({ ...ZERO_MIT });
+    }
+    prevActiveRef.current = active;
+    prevTrippedRef.current = tripped;
+  }, [active, tripped]);
 
   const handleConnectToggle = (): void => {
     if (connected) {
@@ -97,9 +127,7 @@ export const SidebarApp: React.FC = () => {
     const choiceIdx = candChoices[idx] ?? 0;
     const [model, motorId] = entry.candidates[choiceIdx] ?? [entry.model, entry.motorId];
     setEditOut(0);
-    setAppliedOut(0);
     setEditMit({ ...ZERO_MIT });
-    setAppliedMit({ ...ZERO_MIT });
     postEngine({
       type: 'selectMotor',
       spec: {
@@ -136,7 +164,7 @@ export const SidebarApp: React.FC = () => {
       <div className="sb-toolbar">
         <div className="sb-mark">MP</div>
         <strong>MotorProbe</strong>
-        <span className="sb-version">v0.1.0</span>
+        <span className="sb-version">v{APP_VERSION}</span>
         <button
           type="button"
           className="sb-lang"
@@ -186,33 +214,27 @@ export const SidebarApp: React.FC = () => {
             </button>
           </div>
 
-          {channels.map((ch) => (
-            <button
-              key={ch.id}
-              type="button"
-              disabled={connected}
-              className={`channel-card ${ch.id === selectedChannel?.id ? 'selected' : ''}`}
-              onClick={() => {
-                setSelectedChannelId(ch.id);
-                saveUiState({ selectedChannelId: ch.id });
-              }}
-            >
-              <span className={`status-dot ${ch.kind !== 'sim' ? 'on' : ''}`} />
-              <span className="channel-copy">
-                <strong>{ch.label}</strong>
-                <small>{ch.detail}</small>
-              </span>
-              <span className={`ep-tag ${ch.kind !== 'sim' ? 'accent' : ''}`}>
-                {ch.kind.toUpperCase()}
-              </span>
-            </button>
-          ))}
-
-          {pcanError && !connected && (
-            <div style={{ fontSize: 10.5, color: 'var(--vscode-descriptionForeground)', margin: '4px 2px' }}>
-              提示：未检测到 PCAN 驱动（仍可直接使用演示台或 SLCAN）
-            </div>
-          )}
+          {!connected &&
+            channels.map((ch) => (
+              <button
+                key={ch.id}
+                type="button"
+                className={`channel-card ${ch.id === selectedChannel?.id ? 'selected' : ''}`}
+                onClick={() => {
+                  setSelectedChannelId(ch.id);
+                  saveUiState({ selectedChannelId: ch.id });
+                }}
+              >
+                <span className={`status-dot ${ch.occupied ? 'busy' : ch.kind !== 'sim' ? 'on' : ''}`} />
+                <span className="channel-copy">
+                  <strong>{ch.label}</strong>
+                  <small>{ch.detail}</small>
+                </span>
+                <span className={`ep-tag ${ch.kind !== 'sim' ? 'accent' : ''}`}>
+                  {ch.kind.toUpperCase()}
+                </span>
+              </button>
+            ))}
 
           <div style={{ display: 'flex', gap: 6, marginTop: 8, alignItems: 'center' }}>
             <select
@@ -251,14 +273,19 @@ export const SidebarApp: React.FC = () => {
           type="button"
           className="ep-btn danger hero-estop-btn"
           disabled={!connected || !drv}
-          onClick={() => {
-            setAppliedOut(0);
-            setAppliedMit({ ...ZERO_MIT });
-            postEngine({ type: 'estop', reason: '侧边栏急停' });
-          }}
+          onClick={() => postEngine({ type: 'estop', reason: '侧边栏急停' })}
           title="立即发送零扭矩/零电流并归零目标指令，不触发失能猛刹"
         >
-          ⛔ {tr(lang, 'sb.estop')}
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              d="M5.2 1.5h5.6l3.7 3.7v5.6l-3.7 3.7H5.2L1.5 10.8V5.2l3.7-3.7z"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinejoin="round"
+            />
+            <rect x="5.7" y="5.7" width="4.6" height="4.6" rx="0.8" fill="currentColor" />
+          </svg>
+          {tr(lang, 'sb.estop')}
         </button>
 
         {tripped && (
@@ -365,14 +392,18 @@ export const SidebarApp: React.FC = () => {
               {state?.scanning ? `${state.scanStage} (${state.scanCurrent}/${state.scanTotal})` : tr(lang, 'sb.scan')}
             </button>
             <span style={{ fontSize: 10.5, color: 'var(--vscode-descriptionForeground)' }}>ID≤</span>
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
-              style={{ width: 46 }}
+              style={{ width: 48 }}
               min={1}
               max={127}
+              step={1}
+              integer
               value={maxDmId}
-              onChange={(e) => setMaxDmId(Math.max(1, Math.min(127, Number(e.target.value) || 40)))}
+              onValueChange={(next) => {
+                setMaxDmId(next);
+                saveUiState({ maxDmId: next });
+              }}
             />
             <button
               type="button"
@@ -386,21 +417,18 @@ export const SidebarApp: React.FC = () => {
           </div>
 
           {showManualAdd && (
-            <div
-              style={{
-                padding: 7,
-                marginBottom: 6,
-                border: '1px solid var(--vscode-widget-border)',
-                borderRadius: 4,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 5,
-              }}
-            >
+            <div className="manual-add-card">
               <select
                 className="ep-select"
                 value={manualModelIdx}
-                onChange={(e) => setManualModelIdx(Number(e.target.value))}
+                onChange={(e) => {
+                  const idx = Number(e.target.value);
+                  setManualModelIdx(idx);
+                  const def = MANUAL_MODELS[idx];
+                  if (def) {
+                    setManualMotorId((cur) => Math.max(def.idMin, Math.min(def.idMax, cur)));
+                  }
+                }}
               >
                 {MANUAL_MODELS.map((m, idx) => (
                   <option key={m.model} value={idx}>
@@ -410,14 +438,15 @@ export const SidebarApp: React.FC = () => {
               </select>
               <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
                 <span style={{ fontSize: 10.5 }}>ID</span>
-                <input
-                  type="number"
+                <NumericInput
                   className="ep-input mono-num"
                   style={{ width: 48 }}
-                  min={MANUAL_MODELS[manualModelIdx]?.model === 'RM 6623' ? 0 : 1}
-                  max={MANUAL_MODELS[manualModelIdx]?.model === 'RM 6623' ? 7 : MANUAL_MODELS[manualModelIdx]?.protocol === 'gd' ? 126 : 127}
+                  min={MANUAL_MODELS[manualModelIdx]?.idMin ?? 1}
+                  max={MANUAL_MODELS[manualModelIdx]?.idMax ?? 127}
+                  step={1}
+                  integer
                   value={manualMotorId}
-                  onChange={(e) => setManualMotorId(Number(e.target.value) || 1)}
+                  onValueChange={setManualMotorId}
                 />
                 {MANUAL_MODELS[manualModelIdx]?.protocol === 'dm' && (
                   <>
@@ -437,13 +466,15 @@ export const SidebarApp: React.FC = () => {
                   style={{ marginLeft: 'auto' }}
                   onClick={() => {
                     const m = MANUAL_MODELS[manualModelIdx];
+                    const mst = m.protocol === 'dm' ? (parseHexStrict(manualMasterId) ?? 0) : 0;
+                    const clampedId = Math.max(m.idMin, Math.min(m.idMax, manualMotorId));
                     postEngine({
                       type: 'selectMotor',
                       spec: {
                         protocol: m.protocol,
                         model: m.model,
-                        motorId: manualMotorId,
-                        masterId: m.protocol === 'dm' ? parseInt(manualMasterId, 16) || 0 : 0,
+                        motorId: clampedId,
+                        masterId: mst,
                       },
                     });
                     setShowManualAdd(false);
@@ -467,6 +498,7 @@ export const SidebarApp: React.FC = () => {
                 style={{ cursor: active ? 'default' : 'pointer' }}
                 onClick={() => !active && selectScanEntry(e, idx)}
               >
+                <span className={`status-dot ${isSelected ? 'on' : ''}`} />
                 <div className="channel-copy">
                   {e.candidates.length > 1 ? (
                     <select
@@ -492,7 +524,9 @@ export const SidebarApp: React.FC = () => {
                   )}
                   <small>{e.evidence}</small>
                 </div>
-                <span className="ep-tag mono-num">0x{e.fbId.toString(16).toUpperCase()}</span>
+                <span className={`ep-tag mono-num ${isSelected ? 'accent' : ''}`}>
+                  0x{e.fbId.toString(16).toUpperCase()}
+                </span>
               </div>
             );
           })}
@@ -509,7 +543,15 @@ export const SidebarApp: React.FC = () => {
                   </div>
                 </div>
                 <span className="ep-tag accent">
-                  {drv.protocol === 'gd' ? '协议量程' : state?.limitsOk ? '量程就绪' : '读量程中'}
+                  {drv.protocol === 'gd'
+                    ? '协议量程'
+                    : !drv.caps.registers
+                      ? drv.protocol === 'dm'
+                        ? '默认量程'
+                        : '固定量程'
+                      : state?.limitsOk
+                        ? '量程就绪'
+                        : '读量程中'}
                 </span>
               </div>
               <div className="chip-stats">
@@ -549,7 +591,7 @@ export const SidebarApp: React.FC = () => {
                 <span className="unit-pill">rad</span>
               </div>
               <span className="value-number mono-num">
-                {smp ? smp.posMt.toFixed(4) : '—'}
+                {smp && Number.isFinite(smp.posMt) ? smp.posMt.toFixed(4) : '—'}
               </span>
             </div>
             <div className="value-row">
@@ -558,7 +600,7 @@ export const SidebarApp: React.FC = () => {
                 <span className="unit-pill">rad/s</span>
               </div>
               <span className="value-number mono-num">
-                {smp ? smp.vel.toFixed(3) : '—'}
+                {smp && Number.isFinite(smp.vel) ? smp.vel.toFixed(3) : '—'}
               </span>
             </div>
             <div className="value-row">
@@ -567,7 +609,7 @@ export const SidebarApp: React.FC = () => {
                 <span className="unit-pill">{drv?.outUnit ?? 'Nm'}</span>
               </div>
               <span className="value-number mono-num">
-                {smp ? smp.outFb.toFixed(3) : '—'}
+                {smp && Number.isFinite(smp.outFb) ? smp.outFb.toFixed(3) : '—'}
               </span>
             </div>
             <div className="value-row">
@@ -615,16 +657,13 @@ export const SidebarApp: React.FC = () => {
                 value={editMit.p}
                 appliedValue={appliedMit.p}
                 disabled={!drv}
+                canApply={active}
                 onChange={(p) => setEditMit((m) => ({ ...m, p }))}
-                onApply={() => {
-                  setAppliedMit({ ...editMit });
-                  postEngine({ type: 'setTargetMit', cmd: editMit });
-                }}
+                onApply={(p) => postEngine({ type: 'setTargetMit', cmd: { ...editMit, p } })}
                 onZero={() => {
                   const next = { ...editMit, p: 0 };
                   setEditMit(next);
                   if (active) {
-                    setAppliedMit(next);
                     postEngine({ type: 'setTargetMit', cmd: next });
                   }
                 }}
@@ -639,69 +678,60 @@ export const SidebarApp: React.FC = () => {
                 value={editMit.v}
                 appliedValue={appliedMit.v}
                 disabled={!drv}
+                canApply={active}
                 onChange={(v) => setEditMit((m) => ({ ...m, v }))}
-                onApply={() => {
-                  setAppliedMit({ ...editMit });
-                  postEngine({ type: 'setTargetMit', cmd: editMit });
-                }}
+                onApply={(v) => postEngine({ type: 'setTargetMit', cmd: { ...editMit, v } })}
                 onZero={() => {
                   const next = { ...editMit, v: 0 };
                   setEditMit(next);
                   if (active) {
-                    setAppliedMit(next);
                     postEngine({ type: 'setTargetMit', cmd: next });
                   }
                 }}
               />
               <WriteCard
                 label="刚度 Kp"
-                min={0}
-                max={500}
-                step={1}
+                min={state.limits.kpMin}
+                max={state.limits.kpMax}
+                step={state.limits.kpMax - state.limits.kpMin > 800 ? 5 : 1}
                 decimals={2}
                 value={editMit.kp}
                 appliedValue={appliedMit.kp}
                 disabled={!drv}
+                canApply={active}
                 onChange={(kp) => setEditMit((m) => ({ ...m, kp }))}
-                onApply={() => {
-                  setAppliedMit({ ...editMit });
-                  postEngine({ type: 'setTargetMit', cmd: editMit });
-                }}
+                onApply={(kp) => postEngine({ type: 'setTargetMit', cmd: { ...editMit, kp } })}
                 onZero={() => {
                   const next = { ...editMit, kp: 0 };
                   setEditMit(next);
                   if (active) {
-                    setAppliedMit(next);
                     postEngine({ type: 'setTargetMit', cmd: next });
                   }
                 }}
               />
               <WriteCard
                 label="阻尼 Kd"
-                min={0}
-                max={5}
-                step={0.05}
+                min={state.limits.kdMin}
+                max={state.limits.kdMax}
+                step={state.limits.kdMax - state.limits.kdMin > 50 ? 0.5 : 0.05}
                 decimals={3}
                 value={editMit.kd}
                 appliedValue={appliedMit.kd}
                 disabled={!drv}
+                canApply={active}
                 onChange={(kd) => setEditMit((m) => ({ ...m, kd }))}
-                onApply={() => {
-                  setAppliedMit({ ...editMit });
-                  postEngine({ type: 'setTargetMit', cmd: editMit });
-                }}
+                onApply={(kd) => postEngine({ type: 'setTargetMit', cmd: { ...editMit, kd } })}
                 onZero={() => {
                   const next = { ...editMit, kd: 0 };
                   setEditMit(next);
                   if (active) {
-                    setAppliedMit(next);
                     postEngine({ type: 'setTargetMit', cmd: next });
                   }
                 }}
               />
               <WriteCard
                 label="前馈扭矩 t"
-                unit="Nm"
+                unit={drv.outUnit}
                 min={-outLimitMax}
                 max={outLimitMax}
                 step={0.1}
@@ -709,16 +739,13 @@ export const SidebarApp: React.FC = () => {
                 value={editMit.t}
                 appliedValue={appliedMit.t}
                 disabled={!drv}
+                canApply={active}
                 onChange={(t) => setEditMit((m) => ({ ...m, t }))}
-                onApply={() => {
-                  setAppliedMit({ ...editMit });
-                  postEngine({ type: 'setTargetMit', cmd: editMit });
-                }}
+                onApply={(t) => postEngine({ type: 'setTargetMit', cmd: { ...editMit, t } })}
                 onZero={() => {
                   const next = { ...editMit, t: 0 };
                   setEditMit(next);
                   if (active) {
-                    setAppliedMit(next);
                     postEngine({ type: 'setTargetMit', cmd: next });
                   }
                 }}
@@ -727,10 +754,7 @@ export const SidebarApp: React.FC = () => {
                 type="button"
                 className="ep-btn"
                 disabled={!active}
-                onClick={() => {
-                  setAppliedMit({ ...editMit });
-                  postEngine({ type: 'setTargetMit', cmd: editMit });
-                }}
+                onClick={() => postEngine({ type: 'setTargetMit', cmd: editMit })}
               >
                 {tr(lang, 'sb.apply')} (MIT)
               </button>
@@ -747,15 +771,12 @@ export const SidebarApp: React.FC = () => {
                 value={editOut}
                 appliedValue={appliedOut}
                 disabled={!drv}
+                canApply={active}
                 canZeroImmediate={active}
                 onChange={setEditOut}
-                onApply={() => {
-                  setAppliedOut(editOut);
-                  postEngine({ type: 'setTargetOut', value: editOut });
-                }}
+                onApply={(val) => postEngine({ type: 'setTargetOut', value: val })}
                 onZero={() => {
                   setEditOut(0);
-                  setAppliedOut(0);
                   postEngine({ type: 'zeroOutput' });
                 }}
               />
@@ -763,10 +784,7 @@ export const SidebarApp: React.FC = () => {
                 type="button"
                 className="ep-btn"
                 disabled={!active}
-                onClick={() => {
-                  setAppliedOut(editOut);
-                  postEngine({ type: 'setTargetOut', value: editOut });
-                }}
+                onClick={() => postEngine({ type: 'setTargetOut', value: editOut })}
               >
                 {tr(lang, 'sb.apply')}
               </button>
@@ -788,12 +806,14 @@ export const SidebarApp: React.FC = () => {
               onChange={(velEnabled) => pushSafety({ velEnabled })}
             />
             <span style={{ flex: 1, fontSize: 11.5 }}>速度上限 (±rad/s)</span>
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
               style={{ width: 68 }}
+              min={0}
+              step="any"
+              data-wheel-step={0.5}
               value={safetyLim.velMax}
-              onChange={(e) => pushSafety({ velMax: Math.max(0, Number(e.target.value) || 0) })}
+              onValueChange={(velMax) => pushSafety({ velMax })}
             />
           </div>
 
@@ -803,13 +823,14 @@ export const SidebarApp: React.FC = () => {
               onChange={(outEnabled) => pushSafety({ outEnabled })}
             />
             <span style={{ flex: 1, fontSize: 11.5 }}>{drv?.outName ?? '输出'}限幅 (±{drv?.outUnit ?? 'Nm'})</span>
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
               style={{ width: 68 }}
-              step={0.2}
+              min={0}
+              step="any"
+              data-wheel-step={0.2}
               value={safetyLim.outMax}
-              onChange={(e) => pushSafety({ outMax: Math.max(0, Number(e.target.value) || 0) })}
+              onValueChange={(outMax) => pushSafety({ outMax })}
             />
           </div>
 
@@ -830,95 +851,90 @@ export const SidebarApp: React.FC = () => {
           {safetyLim.posEnabled && (
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <span style={{ fontSize: 10.5 }}>Min</span>
-              <input
-                type="number"
+              <NumericInput
                 className="ep-input mono-num"
                 style={{ flex: 1 }}
+                step="any"
+                data-wheel-step={0.5}
                 value={safetyLim.posMin}
-                onChange={(e) => pushSafety({ posMin: Number(e.target.value) || 0 })}
+                onValueChange={(posMin) => pushSafety({ posMin })}
               />
               <span style={{ fontSize: 10.5 }}>Max</span>
-              <input
-                type="number"
+              <NumericInput
                 className="ep-input mono-num"
                 style={{ flex: 1 }}
+                step="any"
+                data-wheel-step={0.5}
                 value={safetyLim.posMax}
-                onChange={(e) => pushSafety({ posMax: Number(e.target.value) || 0 })}
+                onValueChange={(posMax) => pushSafety({ posMax })}
               />
             </div>
           )}
 
           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
             <span style={{ flex: 1, fontSize: 11.5 }}>温度上限 (℃，0=关闭)</span>
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
               style={{ width: 62 }}
+              min={0}
+              step={5}
               value={safetyLim.tempMax}
-              onChange={(e) => pushSafety({ tempMax: Math.max(0, Number(e.target.value) || 0) })}
+              onValueChange={(tempMax) => pushSafety({ tempMax })}
             />
             <span style={{ fontSize: 11.5 }}>超时(ms，0=关闭)</span>
-            <input
-              type="number"
+            <NumericInput
               className="ep-input mono-num"
               style={{ width: 56 }}
+              min={0}
+              step={10}
+              integer
               value={Math.round(safetyLim.fbTimeout * 1000)}
-              onChange={(e) => pushSafety({ fbTimeout: Math.max(0, (Number(e.target.value) || 0) / 1000) })}
+              onValueChange={(ms) => pushSafety({ fbTimeout: ms / 1000 })}
             />
           </div>
         </div>
       </details>
 
-      {/* 5. Quick Navigation Links (Modeled on EmberProbe's RTT / Peripherals / RTOS sections) */}
+      {/* 5. Quick Navigation Links */}
       <details className="sb-section" open>
         <summary>
           <span>{tr(lang, 'sb.shortcuts')}</span>
         </summary>
-        <div className="sb-body" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <button
-            type="button"
-            className="channel-card"
-            onClick={() => postToHost({ type: 'openWorkbench', mode: 'sysid' })}
-          >
-            <span className="channel-copy">
-              <strong>频响辨识与模型拟合 (Bode)</strong>
-              <small>阶跃 / 步进正弦 / 扫频 / PRBS → J, b, Fc, Td</small>
-            </span>
-            <span className="ep-tag">打开</span>
-          </button>
-          <button
-            type="button"
-            className="channel-card"
-            onClick={() => postToHost({ type: 'openWorkbench', mode: 'loop' })}
-          >
-            <span className="channel-copy">
-              <strong>上位机闭环测试 (RMPP PID)</strong>
-              <small>速度 PI · 串级位置环 · P/I/D 分量波形</small>
-            </span>
-            <span className="ep-tag">打开</span>
-          </button>
-          <button
-            type="button"
-            className="channel-card"
-            onClick={() => postToHost({ type: 'openWorkbench', mode: 'regs' })}
-          >
-            <span className="channel-copy">
-              <strong>电机参数寄存器表</strong>
-              <small>0x00~0x51 读写 · Flash 保存 · 修改 ID</small>
-            </span>
-            <span className="ep-tag">打开</span>
-          </button>
-          <button
-            type="button"
-            className="channel-card"
-            onClick={() => postToHost({ type: 'openBusMonitor' })}
-          >
-            <span className="channel-copy">
-              <strong>底部 CAN 报文与延迟终端</strong>
-              <small>实时收发监控 · 总线负载率 · 原始帧发送</small>
-            </span>
-            <span className="ep-tag">面板</span>
-          </button>
+        <div className="sb-body">
+          <div className="quick-nav-grid">
+            <button
+              type="button"
+              className="quick-nav-btn"
+              onClick={() => postToHost({ type: 'openWorkbench', mode: 'sysid' })}
+            >
+              <span>频响辨识</span>
+              <span className="ep-tag">Bode</span>
+            </button>
+            <button
+              type="button"
+              className="quick-nav-btn"
+              onClick={() => postToHost({ type: 'openWorkbench', mode: 'loop' })}
+            >
+              <span>闭环测试</span>
+              <span className="ep-tag">PID</span>
+            </button>
+            <button
+              type="button"
+              className="quick-nav-btn"
+              onClick={() => postToHost({ type: 'openWorkbench', mode: 'regs' })}
+            >
+              <span>寄存器表</span>
+              <span className="ep-tag">0x00</span>
+            </button>
+            <button
+              type="button"
+              className="quick-nav-btn"
+              onClick={() => postToHost({ type: 'openBusMonitor' })}
+            >
+              <span>CAN 报文</span>
+              <span className="ep-tag">总线</span>
+            </button>
+          </div>
         </div>
       </details>
     </div>

@@ -89,8 +89,6 @@ export class DjiDriver extends Driver {
   readonly outName = '电流';
   get outUnit(): string { return this.m.outUnit ?? 'A'; }
   readonly m: DjiModelDef;
-  private last6623Pos: number | null = null;
-  private last6623T: number | null = null;
 
   constructor(model = 'M3508 (C620)', motorId = 1) {
     const m = DJI_MODELS[model];
@@ -159,24 +157,22 @@ export class DjiDriver extends Driver {
     return canId === this.fbId && data.length >= 7;
   }
 
-  override parse(_canId: number, data: Uint8Array, t?: number): Feedback | null {
+  override parse(_canId: number, data: Uint8Array): Feedback | null {
     const ang = (data[0] << 8) | data[1];
     if (this.m.feedbackFormat === '6623') {
       const actual = i16(data[2], data[3]);
       let rotor = (ang / 8192.0) * 2 * Math.PI;
       if (rotor >= Math.PI) rotor -= 2 * Math.PI;
-      let velocity = Number.NaN;
-      if (t !== undefined && this.last6623T !== null && this.last6623Pos !== null && t > this.last6623T) {
-        let delta = rotor - this.last6623Pos;
-        if (delta > Math.PI) delta -= 2 * Math.PI;
-        else if (delta < -Math.PI) delta += 2 * Math.PI;
-        velocity = delta / (t - this.last6623T);
-      }
-      this.last6623Pos = rotor;
-      this.last6623T = t ?? this.last6623T;
       return {
-        pos: rotor, vel: velocity, out: actual, temp: Number.NaN, temp2: Number.NaN,
-        code: -1, enabled: null, motorId: this.motorId, raw: new Uint8Array(data),
+        pos: rotor / this.m.gr,
+        vel: Number.NaN,
+        out: actual,
+        temp: Number.NaN,
+        temp2: Number.NaN,
+        code: -1,
+        enabled: null,
+        motorId: this.motorId,
+        raw: new Uint8Array(data),
       };
     }
     const rpm = i16(data[2], data[3]);
@@ -228,7 +224,10 @@ export class DjiDriver extends Driver {
         const command = i16(data[4], data[5]);
         let pos = (ang / 8192.0) * 2 * Math.PI;
         if (pos >= Math.PI) pos -= 2 * Math.PI;
-        return `位置: ${pos.toFixed(5)} rad, 电流: ${actual >= 0 ? '+' : ''}${actual} 原始值, 指令: ${command} 原始值`;
+        const posTxt = pos.toFixed(5).padStart(8, ' ');
+        const actTxt = `${actual >= 0 ? '+' : ''}${actual}`.padStart(6, ' ');
+        const cmdTxt = `${command >= 0 ? '+' : ''}${command}`.padStart(6, ' ');
+        return `位置: ${posTxt} rad, 速度: —, 电流: ${actTxt} 原始值, 指令: ${cmdTxt} 原始值`;
       }
       const rpm = i16(data[2], data[3]);
       const cur = i16(data[4], data[5]);

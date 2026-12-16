@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 export interface WriteCardProps {
   label: string;
@@ -10,9 +10,10 @@ export interface WriteCardProps {
   value: number;
   appliedValue: number;
   disabled?: boolean;
+  canApply?: boolean;
   canZeroImmediate?: boolean;
   onChange: (val: number) => void;
-  onApply: () => void;
+  onApply: (val: number) => void;
   onZero: () => void;
 }
 
@@ -28,31 +29,50 @@ export const WriteCard: React.FC<WriteCardProps> = ({
   value,
   appliedValue,
   disabled = false,
+  canApply = true,
   canZeroImmediate = false,
   onChange,
   onApply,
   onZero,
 }) => {
   const [text, setText] = useState(() => value.toFixed(decimals));
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setText(Number(value.toFixed(decimals)).toString());
+    if (document.activeElement !== inputRef.current) {
+      setText(Number(value.toFixed(decimals)).toString());
+    }
   }, [value, decimals]);
 
   const isPending = Math.abs(value - appliedValue) > 1e-9;
   const span = max - min;
   const sliderPos = span > 0 ? Math.round(((value - min) / span) * SLIDER_STEPS) : 0;
 
-  const clampVal = (v: number): number => Math.max(min, Math.min(max, v));
+  const clampVal = useCallback((v: number): number => Math.max(min, Math.min(max, v)), [min, max]);
 
-  const commitInput = (raw: string): void => {
-    const parsed = parseFloat(raw);
-    if (Number.isFinite(parsed)) {
-      onChange(clampVal(parsed));
-    } else {
+  const commitInput = useCallback(
+    (raw: string): number | null => {
+      const parsed = parseFloat(raw);
+      if (Number.isFinite(parsed)) {
+        const clamped = clampVal(parsed);
+        onChange(clamped);
+        return clamped;
+      }
       setText(Number(value.toFixed(decimals)).toString());
-    }
-  };
+      return null;
+    },
+    [clampVal, decimals, onChange, value],
+  );
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    const onWheelCommit = (): void => {
+      commitInput(el.value);
+    };
+    el.addEventListener('number-wheel-input', onWheelCommit);
+    return () => el.removeEventListener('number-wheel-input', onWheelCommit);
+  }, [commitInput]);
 
   return (
     <div className={`write-card ${isPending ? 'pending' : ''}`}>
@@ -70,12 +90,17 @@ export const WriteCard: React.FC<WriteCardProps> = ({
             type="button"
             className="step-btn"
             disabled={disabled}
-            onClick={() => onChange(clampVal(Number((value - step).toFixed(decimals + 2))))}
+            onClick={() => {
+              const next = clampVal(Number((value - step).toFixed(decimals + 2)));
+              setText(Number(next.toFixed(decimals)).toString());
+              onChange(next);
+            }}
             title={`-${step}`}
           >
             −
           </button>
           <input
+            ref={inputRef}
             type="text"
             inputMode="decimal"
             data-wheel-step={step}
@@ -88,10 +113,9 @@ export const WriteCard: React.FC<WriteCardProps> = ({
             onBlur={() => commitInput(text)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
-                const parsed = parseFloat(text);
-                if (Number.isFinite(parsed)) {
-                  onChange(clampVal(parsed));
-                  setTimeout(onApply, 0);
+                const next = commitInput(text);
+                if (next !== null && canApply) {
+                  onApply(next);
                 }
               }
             }}
@@ -100,7 +124,11 @@ export const WriteCard: React.FC<WriteCardProps> = ({
             type="button"
             className="step-btn"
             disabled={disabled}
-            onClick={() => onChange(clampVal(Number((value + step).toFixed(decimals + 2))))}
+            onClick={() => {
+              const next = clampVal(Number((value + step).toFixed(decimals + 2)));
+              setText(Number(next.toFixed(decimals)).toString());
+              onChange(next);
+            }}
             title={`+${step}`}
           >
             +
@@ -109,7 +137,10 @@ export const WriteCard: React.FC<WriteCardProps> = ({
             type="button"
             className="step-btn"
             disabled={disabled && !canZeroImmediate}
-            onClick={onZero}
+            onClick={() => {
+              setText('0');
+              onZero();
+            }}
             title="置零（输出中立即生效）"
           >
             0

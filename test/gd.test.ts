@@ -56,16 +56,15 @@ describe('GD classic CAN driver', () => {
     expect(parseGdModelReply(new Uint8Array([7, 0]))).toBeNull();
   });
 
-  it('maps zero-based RM 6623 IDs and derives velocity across the angle wrap', () => {
+  it('maps zero-based RM 6623 IDs and leaves velocity estimation to the engine window', () => {
     const driver = new DjiDriver('RM 6623', 0);
     expect(driver.fbId).toBe(0x205);
     expect(driver.ctrl).toEqual([0x1ff, 0]);
     const first = new Uint8Array([0x1f, 0xff, 0, 10, 0, 0, 0, 0]);
     const second = new Uint8Array([0, 0, 0, 20, 0, 0, 0, 0]);
-    driver.parse(driver.fbId, first, 1.0);
-    const fb = driver.parse(driver.fbId, second, 1.01)!;
-    expect(Number.isFinite(fb.vel)).toBe(true);
-    expect(fb.vel).toBeGreaterThan(0);
+    driver.parse(driver.fbId, first);
+    const fb = driver.parse(driver.fbId, second)!;
+    expect(Number.isNaN(fb.vel)).toBe(true);
     expect(fb.out).toBe(20);
   });
 });

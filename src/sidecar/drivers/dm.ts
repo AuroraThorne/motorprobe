@@ -2,36 +2,45 @@ import { DriverCaps, DriverSummary, Limits, MitCommand } from '../../shared/prot
 import { Driver, Feedback, FrameTuple } from './base';
 import * as P from './dmProtocol';
 
-export const DM_MODELS: Record<string, { family: 'hm' | 'dm' | 'both'; note: string }> = {
-  HM9816G9: { family: 'hm', note: 'HM 关节电机，对标达妙 J8009P' },
-  'DM-J8009P': { family: 'dm', note: '达妙 J8009P-2EC' },
-  '达妙/HM 通用': { family: 'both', note: '型号未知，按协议族通用处理' },
+export const DM_MODELS: Record<string, { family: 'hm' | 'dm' | 'both'; note: string; canRegisters: boolean }> = {
+  HM9816G9: { family: 'hm', note: 'HM 关节电机，对标达妙 J8009P', canRegisters: true },
+  'DM-J8009P': { family: 'dm', note: '达妙 J8009P-2EC', canRegisters: true },
+  'DM-J4340-2EC': { family: 'dm', note: '达妙 J4340-2EC 减速电机', canRegisters: true },
+  'DM-J4310-2EC': { family: 'dm', note: '达妙 J4310-2EC 减速电机', canRegisters: true },
+  'DM-J6006-2EC': { family: 'dm', note: '达妙 J6006-2EC 减速电机（无 CAN 参数协议）', canRegisters: false },
+  '达妙/HM 通用': { family: 'both', note: '型号未知，按协议族通用处理', canRegisters: true },
+};
+
+const BASE_DM_CAPS: DriverCaps = {
+  mit: true,
+  registers: true,
+  enableCmd: true,
+  zero: true,
+  clear: true,
+  statusCode: true,
 };
 
 export class DmDriver extends Driver {
   readonly protocol = 'dm' as const;
   readonly protocolName = '达妙/HM MIT';
-  readonly caps: DriverCaps = {
-    mit: true,
-    registers: true,
-    enableCmd: true,
-    zero: true,
-    clear: true,
-    statusCode: true,
-  };
+  readonly caps: DriverCaps;
   readonly outName = '扭矩';
   readonly outUnit = 'Nm';
   readonly family: 'hm' | 'dm' | 'both';
+  readonly canRegisters: boolean;
   lim: Limits = { ...P.DEFAULT_LIMITS };
-  limitsOk = false;
+  limitsOk: boolean;
   private readonly _masterId: number;
 
   constructor(model = 'HM9816G9', motorId = 1, masterId = 0) {
     super(model, motorId);
     this._masterId = masterId;
-    const meta = DM_MODELS[model] ?? { family: 'both', note: '' };
+    const meta = DM_MODELS[model] ?? { family: 'both', note: '', canRegisters: true };
     this.family = meta.family;
     this.note = meta.note;
+    this.canRegisters = meta.canRegisters;
+    this.caps = { ...BASE_DM_CAPS, registers: this.canRegisters };
+    this.limitsOk = !this.canRegisters;
   }
 
   override get masterId(): number {
@@ -84,7 +93,7 @@ export class DmDriver extends Driver {
 
   invalidateLimits(): void {
     this.lim = { ...P.DEFAULT_LIMITS };
-    this.limitsOk = false;
+    this.limitsOk = !this.canRegisters;
   }
 
   isConfigReply(data: Uint8Array, motorId?: number): boolean {

@@ -615,9 +615,10 @@ input[type='number']::-webkit-outer-spin-button {
 }
 .write-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px 6px;
 }
 .write-title-group {
   display: flex;
@@ -641,6 +642,8 @@ input[type='number']::-webkit-outer-spin-button {
 }
 .write-controls {
   display: flex;
+  flex: none;
+  margin-left: auto;
   align-items: center;
   gap: 3px;
 }
@@ -912,11 +915,18 @@ input[type='number']::-webkit-outer-spin-button {
 }
 .float-grip {
   position: absolute;
-  right: 0;
-  bottom: 0;
+  right: 2px;
+  bottom: 2px;
   width: 14px;
   height: 14px;
   cursor: nwse-resize;
+  opacity: 0.55;
+  background:
+    linear-gradient(135deg, transparent 50%, var(--vscode-descriptionForeground, #8a8a8a) 50%, transparent 58%),
+    linear-gradient(135deg, transparent 72%, var(--vscode-descriptionForeground, #8a8a8a) 72%, transparent 80%);
+}
+.float-grip:hover {
+  opacity: 1;
 }
 
 /* Chart Stage & Dual-Handle Range Timeline */
@@ -1024,29 +1034,45 @@ input[type='number']::-webkit-outer-spin-button {
   font-size: 10px;
 }
 .uplot-slot {
+  display: flex;
+  flex-direction: column;
   flex: 1 1 0;
   min-height: 44px;
   position: relative;
   overflow: hidden;
 }
 .uplot-canvas-host {
+  flex: 1 1 0;
+  min-height: 0;
   width: 100%;
-  height: 100%;
+}
+.uplot-slot-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px 1px;
+  font-size: 10.5px;
+  color: var(--vscode-descriptionForeground, #8a8a8a);
 }
 .loop-preview-label {
   position: absolute;
-  top: 6px;
-  right: 16px;
+  z-index: 2;
+  top: 28px;
+  right: 14px;
+  padding: 2px 7px;
+  border: 1px solid var(--mp-border, var(--vscode-widget-border, #454545));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--vscode-editor-background, #1e1e1e) 88%, transparent);
   color: var(--vscode-descriptionForeground, #8a8a8a);
-  font-size: 11px;
+  font-size: 10.5px;
   pointer-events: none;
 }
 .response-selector {
-  position: absolute;
-  z-index: 3;
-  top: 4px;
-  right: 16px;
-  width: 170px;
+  width: 168px;
+  min-height: 22px;
+  padding: 1px 6px;
   font-size: 11px;
 }
 
@@ -1296,13 +1322,18 @@ body.cmk-resizing-rows * {
 }
 .bus-row {
   display: grid;
-  grid-template-columns: 78px 90px 58px 86px 40px 185px minmax(120px, 1fr);
+  grid-template-columns: 78px 104px 54px 88px 40px 185px minmax(140px, 1fr);
   align-items: center;
   gap: 8px;
   height: 23px;
   padding: 0 10px;
   border-bottom: 1px solid color-mix(in srgb, var(--vscode-widget-border, rgba(128, 128, 128, 0.2)) 45%, transparent);
   white-space: nowrap;
+}
+.bus-row > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .bus-row.head {
   position: sticky;
@@ -1454,6 +1485,7 @@ body.cmk-resizing-rows * {
 }
 .ep-input,
 .ep-select {
+  min-width: 0;
   min-height: 27px;
   border-color: var(--mp-border);
   background: color-mix(in srgb, var(--vscode-input-background, #3c3c3c) 88%, var(--vscode-editor-background, #1e1e1e));
@@ -1567,6 +1599,165 @@ body.cmk-resizing-rows * {
   border-bottom-color: color-mix(in srgb, var(--mp-border) 65%, transparent);
 }
 .bus-row.head {
+  background: var(--mp-surface-raised);
+}
+
+/* ======================== Polish: Scrollbars, Floating Bounds, Chips & Alerts ======================== */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  background: var(--vscode-scrollbarSlider-background, rgba(121, 121, 121, 0.35));
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--vscode-scrollbarSlider-hoverBackground, rgba(121, 121, 121, 0.55));
+}
+
+.wb-group.wb-group-end,
+.wb-group:has(+ .wb-group-end) {
+  border-right: 0;
+  padding-right: 0;
+}
+.wb-notice-bar {
+  padding: 0 12px 7px;
+}
+.wb-notice-bar .ep-notice {
+  margin: 0;
+}
+.wb-layout.panel-floating > .wb-side {
+  max-width: calc(100% - 16px);
+  max-height: calc(100% - 16px);
+}
+.motor-hero-banner > div:first-child {
+  min-width: 0;
+}
+.motor-hero-title,
+.motor-hero-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.manual-add-card {
+  padding: 8px;
+  margin-bottom: 6px;
+  border: 1px solid var(--mp-border);
+  border-radius: var(--mp-radius);
+  background: var(--mp-surface-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ref-chip {
+  flex: none;
+  padding: 1px 5px;
+  border: 1px solid var(--mp-border);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--vscode-descriptionForeground, #8a8a8a);
+  font-size: 9.5px;
+  line-height: 13px;
+  cursor: pointer;
+  opacity: 0.65;
+  transition: opacity 0.12s ease, border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.ref-chip:hover {
+  opacity: 1;
+}
+.ref-chip.on {
+  opacity: 1;
+  color: var(--mp-accent);
+  border-color: var(--mp-accent-border);
+  background: var(--mp-accent-soft);
+}
+.sb-version {
+  border-color: var(--mp-border);
+  background: var(--mp-surface-raised);
+  font-family: 'Cascadia Mono', Consolas, monospace;
+}
+.hero-estop-btn {
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--mp-danger) 28%, transparent);
+}
+.reg-table tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--vscode-foreground, #cccccc) 1.5%, transparent);
+}
+.reg-table tr:hover td {
+  background: var(--mp-surface-hover);
+}
+.reg-table tr.modified td {
+  background: color-mix(in srgb, var(--vscode-charts-yellow, #cca700) 13%, transparent);
+}
+
+/* ======================== Compact Navigation & Visual Hierarchy Polish ======================== */
+.ep-btn svg {
+  flex: none;
+}
+.ep-btn.compact-pill {
+  min-height: 20px;
+  padding: 1px 7px;
+  border-radius: 9px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.quick-nav-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.quick-nav-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--mp-border);
+  border-radius: var(--mp-radius);
+  color: var(--vscode-foreground, #cccccc);
+  background: var(--mp-surface-raised);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 100ms ease;
+}
+.quick-nav-btn:hover {
+  border-color: var(--mp-accent-border);
+  background: var(--mp-surface-hover);
+}
+.quick-nav-btn:active {
+  transform: translateY(1px);
+}
+.quick-nav-btn:focus-visible {
+  outline: 2px solid var(--mp-accent);
+  outline-offset: 2px;
+}
+.channel-connect-block {
+  border-color: var(--mp-border);
+  border-radius: var(--mp-radius);
+  background: linear-gradient(155deg, var(--mp-accent-soft), transparent 72%), var(--mp-surface-raised);
+}
+.value-row,
+.write-card,
+.chip-stat {
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.value-row:hover {
+  border-color: color-mix(in srgb, var(--mp-accent-border) 72%, var(--mp-border));
+}
+.chart-head-bar {
+  min-height: 32px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--mp-border);
+  background: var(--mp-surface);
+}
+.sysid-transfer-grid > div {
+  border-color: var(--mp-border);
+  border-radius: var(--mp-radius);
   background: var(--mp-surface-raised);
 }
 
