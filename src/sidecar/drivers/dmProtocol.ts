@@ -239,22 +239,36 @@ export interface ConfigReply {
 }
 
 export function parseConfigReply(d: Uint8Array): ConfigReply | null {
-  if (d.length < 8 || !CONFIG_CMDS.includes(d[2])) {
+  if (d.length < 4 || !CONFIG_CMDS.includes(d[2])) {
+    return null;
+  }
+  if (d[2] !== CMD_SAVE && d.length < 8) {
     return null;
   }
   return {
     motorId: d[0] | (d[1] << 8),
     cmd: d[2],
     sub: d[3],
-    raw4: d.slice(4, 8),
+    raw4: d.length >= 8 ? d.slice(4, 8) : new Uint8Array(4),
   };
 }
 
-export function matchesRequest(d: Uint8Array, req: Uint8Array): boolean {
+export function matchesRequest(
+  d: Uint8Array,
+  req: Uint8Array,
+  expectedMotorIds?: readonly number[],
+): boolean {
   if (d.length < 4 || req.length < 4 || !CONFIG_CMDS.includes(d[2])) {
     return false;
   }
-  return d[0] === req[0] && d[1] === req[1] && d[2] === req[2] && d[3] === req[3];
+  if (d[2] !== req[2] || d[3] !== req[3]) {
+    return false;
+  }
+  if (expectedMotorIds && expectedMotorIds.length > 0) {
+    const repId = d[0] | (d[1] << 8);
+    return expectedMotorIds.includes(repId);
+  }
+  return d[0] === req[0] && d[1] === req[1];
 }
 
 export function hexdata(d: Uint8Array): string {

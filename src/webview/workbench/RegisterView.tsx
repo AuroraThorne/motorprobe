@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { formatHexId, parseIdInput } from '../../shared/protocol';
 import { REG_BY_NAME, REG_BY_RID, REGISTERS, SRC_TEXT, TYPE_TXT } from '../../shared/registers';
 import { consumeImportedRegs, useClientStore } from '../shared/clientStore';
 import { PillSwitch } from '../shared/NoticeBanner';
-import { NumericInput } from '../shared/NumericInput';
 import { postEngine, postToHost } from '../shared/vscodeApi';
 
 export const RegisterView: React.FC = () => {
@@ -11,8 +11,8 @@ export const RegisterView: React.FC = () => {
   const [search, setSearch] = useState('');
   const [edits, setEdits] = useState<Record<number, string>>({});
   const [showIdModal, setShowIdModal] = useState(false);
-  const [newMotorId, setNewMotorId] = useState(1);
-  const [newMasterHex, setNewMasterHex] = useState('0');
+  const [newMotorIdInput, setNewMotorIdInput] = useState('0x01');
+  const [newMasterHex, setNewMasterHex] = useState('0x00');
   const [idModalError, setIdModalError] = useState('');
 
   const drv = state?.driver ?? null;
@@ -22,8 +22,8 @@ export const RegisterView: React.FC = () => {
   useEffect(() => {
     setEdits({});
     if (drv) {
-      setNewMotorId(drv.motorId);
-      setNewMasterHex(drv.masterId >= 0 ? drv.masterId.toString(16).toUpperCase() : '0');
+      setNewMotorIdInput(formatHexId(drv.motorId));
+      setNewMasterHex(drv.masterId >= 0 ? formatHexId(drv.masterId) : '0x00');
     }
   }, [drv?.title]);
 
@@ -116,7 +116,7 @@ export const RegisterView: React.FC = () => {
             {!drv
               ? '请先在左侧边栏连接总线并选择一台电机'
               : hasRegs
-                ? `电机控制帧 ID: ${drv.motorId}  |  反馈 Master ID: 0x${drv.masterId.toString(16).toUpperCase()}  |  ${drv.note || ''}`
+                ? `电机控制帧 ID: ${drv.motorId} (${formatHexId(drv.motorId)})  |  反馈 Master ID: ${formatHexId(drv.masterId)} (${drv.masterId})  |  ${drv.note || ''}`
                 : `电调 ID: ${drv.motorId}  |  反馈 0x${drv.fbId.toString(16).toUpperCase().padStart(3, '0')}  |  控制帧 0x${(drv.ctrlId ?? 0x200).toString(16).toUpperCase().padStart(3, '0')} 第 ${(drv.ctrlSlot ?? 0) + 1} 槽  |  减速比 ${Number((drv.gr ?? 1).toPrecision(6))}`}
           </div>
           {drv && hasRegs && lim && (
@@ -138,6 +138,17 @@ export const RegisterView: React.FC = () => {
         )}
       </div>
 
+      {hasRegs && blocked && (
+        <div className="ep-notice warning" style={{ margin: 0 }}>
+          <div className="ep-notice-head">
+            <span className="ep-notice-text">当前电机处于使能状态，参数读写、修改 ID 与保存到 Flash 已锁定，请先失能。</span>
+            <button type="button" className="ep-btn mini" onClick={() => postEngine({ type: 'disable' })}>
+              立即失能
+            </button>
+          </div>
+        </div>
+      )}
+
       {!hasRegs ? (
         <div className="chart-box" style={{ justifyContent: 'center', alignItems: 'center', color: 'var(--vscode-descriptionForeground)' }}>
           {!drv
@@ -151,7 +162,13 @@ export const RegisterView: React.FC = () => {
       ) : (
         <>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-            <button type="button" className="ep-btn" onClick={handleReadAll}>
+            <button
+              type="button"
+              className="ep-btn"
+              disabled={blocked}
+              onClick={handleReadAll}
+              title={blocked ? '电机使能中，请先失能后再读写寄存器' : ''}
+            >
               全部读取 ({visibleRegs.length})
             </button>
             <button
@@ -239,7 +256,9 @@ export const RegisterView: React.FC = () => {
                     rec && rec.value !== null
                       ? r.typ === 'f'
                         ? Number(rec.value.toPrecision(7)).toString()
-                        : String(Math.trunc(rec.value))
+                        : r.rid === 0x07 || r.rid === 0x08
+                          ? `${Math.trunc(rec.value)} (${formatHexId(Math.trunc(rec.value))})`
+                          : String(Math.trunc(rec.value))
                       : '';
                   return (
                     <tr key={r.rid} className={isMod ? 'modified' : ''}>
@@ -273,8 +292,9 @@ export const RegisterView: React.FC = () => {
                             <button
                               type="button"
                               className="ep-btn ghost mini"
+                              disabled={blocked}
                               onClick={() => postEngine({ type: 'readReg', rid: r.rid })}
-                              title="单独读取该只读寄存器"
+                              title={blocked ? '电机使能中，请先失能' : '单独读取该只读寄存器'}
                             >
                               读
                             </button>
@@ -302,8 +322,9 @@ export const RegisterView: React.FC = () => {
                             <button
                               type="button"
                               className="ep-btn ghost mini"
+                              disabled={blocked}
                               onClick={() => postEngine({ type: 'readReg', rid: r.rid })}
-                              title="单独读取该寄存器"
+                              title={blocked ? '电机使能中，请先失能' : '单独读取该寄存器'}
                             >
                               读
                             </button>
@@ -334,34 +355,49 @@ export const RegisterView: React.FC = () => {
         </>
       )}
 
-      {showIdModal && (
+      {showIdModal && (() => {
+        const parsedMid = parseIdInput(newMotorIdInput, false);
+        const parsedMst = parseIdInput(newMasterHex, true);
+        return (
         <div className="ep-overlay" onClick={() => setShowIdModal(false)}>
-          <div className="ep-modal" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
+          <div className="ep-modal" style={{ maxWidth: 440 }} onClick={(e) => e.stopPropagation()}>
             <h3>修改电机 CAN ID 与反馈 Master ID</h3>
             <p style={{ margin: 0, fontSize: 11.5, color: 'var(--vscode-descriptionForeground)' }}>
-              将依次写入 0x07 (Master ID)、0x08 (电机 ID) 并发送 AA 01 保存至 Flash。修改后请给电机断电重启并重新扫描总线。
+              支持十六进制（如 0x01、0x0B、0x11）或十进制（1~127）。将依次写入 0x07、0x08 并发送 AA 01 保存至 Flash。
             </p>
-            <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 8, alignItems: 'center' }}>
-              <span>新电机 ID (1~127)</span>
-              <NumericInput
+            <div style={{ display: 'grid', gridTemplateColumns: '125px 1fr auto', gap: 8, alignItems: 'center' }}>
+              <span>新电机 ID (0x01~0x7F)</span>
+              <input
+                type="text"
                 className="ep-input mono-num"
-                min={1}
-                max={127}
-                step={1}
-                integer
-                value={newMotorId}
-                onValueChange={setNewMotorId}
+                placeholder="如 0x01 或 17"
+                value={newMotorIdInput}
+                onChange={(e) => {
+                  setIdModalError('');
+                  setNewMotorIdInput(e.target.value);
+                }}
               />
+              <span className="mono-num" style={{ fontSize: 11, color: 'var(--vscode-descriptionForeground)', minWidth: 82 }}>
+                {parsedMid !== null && parsedMid >= 1 && parsedMid <= 127
+                  ? `${parsedMid} (${formatHexId(parsedMid)})`
+                  : '无效 ID'}
+              </span>
               <span>新 Master ID (hex)</span>
               <input
                 type="text"
                 className="ep-input mono-num"
+                placeholder="如 0x21 或 21"
                 value={newMasterHex}
                 onChange={(e) => {
                   setIdModalError('');
                   setNewMasterHex(e.target.value);
                 }}
               />
+              <span className="mono-num" style={{ fontSize: 11, color: 'var(--vscode-descriptionForeground)', minWidth: 82 }}>
+                {parsedMst !== null && parsedMst >= 0 && parsedMst <= 0x7fe
+                  ? `${parsedMst} (${formatHexId(parsedMst)})`
+                  : '无效'}
+              </span>
             </div>
             {idModalError && (
               <div className="ep-notice error" style={{ margin: 0 }}>
@@ -376,17 +412,15 @@ export const RegisterView: React.FC = () => {
                 type="button"
                 className="ep-btn"
                 onClick={() => {
-                  const cleanHex = newMasterHex.trim().replace(/^0x/i, '');
-                  if (!/^[0-9a-fA-F]+$/.test(cleanHex)) {
-                    setIdModalError('Master ID 须为有效的十六进制数（如 0 或 12）');
+                  if (parsedMid === null || parsedMid < 1 || parsedMid > 127) {
+                    setIdModalError('新电机 ID 须为 1~127（十六进制 0x01~0x7F）');
                     return;
                   }
-                  const mst = parseInt(cleanHex, 16);
-                  if (!Number.isFinite(mst) || mst < 0 || mst > 0x7fe) {
-                    setIdModalError('Master ID 范围应为 0x0 ~ 0x7FE');
+                  if (parsedMst === null || parsedMst < 0 || parsedMst > 0x7fe) {
+                    setIdModalError('Master ID 须为有效的十六进制数，范围 0x00 ~ 0x7FE');
                     return;
                   }
-                  postEngine({ type: 'changeMotorIds', newMotorId, newMasterId: mst });
+                  postEngine({ type: 'changeMotorIds', newMotorId: parsedMid, newMasterId: parsedMst });
                   setShowIdModal(false);
                 }}
               >
@@ -395,7 +429,8 @@ export const RegisterView: React.FC = () => {
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

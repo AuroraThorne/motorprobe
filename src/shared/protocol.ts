@@ -461,3 +461,27 @@ export type HostToWebviewMessage =
   | { type: 'lang'; lang: 'zh' | 'en' }
   | { type: 'importedRegs'; regs: Record<string, number> }
   | { type: 'clearBusLog' };
+
+export function parseIdInput(raw: string, defaultHex = false): number | null {
+  const s = raw.trim();
+  if (!s) return null;
+  if (/^0x/i.test(s)) {
+    const body = s.slice(2);
+    if (!/^[0-9a-fA-F]+$/.test(body)) return null;
+    const v = parseInt(body, 16);
+    return Number.isFinite(v) ? v : null;
+  }
+  if (defaultHex || /[a-fA-F]/.test(s)) {
+    if (!/^[0-9a-fA-F]+$/.test(s)) return null;
+    const v = parseInt(s, 16);
+    return Number.isFinite(v) ? v : null;
+  }
+  if (!/^[0-9]+$/.test(s)) return null;
+  const v = parseInt(s, 10);
+  return Number.isFinite(v) ? v : null;
+}
+
+export function formatHexId(id: number): string {
+  const n = Math.max(0, Math.trunc(id));
+  return `0x${n.toString(16).toUpperCase().padStart(2, '0')}`;
+}

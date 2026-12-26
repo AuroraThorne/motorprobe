@@ -6,7 +6,9 @@ import {
   BaudRateKey,
   BITRATE_HZ,
   DEFAULT_SAFETY_LIMITS,
+  formatHexId,
   MitCommand,
+  parseIdInput,
   SafetyLimits,
   ScanEntry,
   ZERO_MIT,
@@ -53,8 +55,8 @@ export const SidebarApp: React.FC = () => {
   const [candChoices, setCandChoices] = useState<Record<number, number>>({});
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [manualModelIdx, setManualModelIdx] = useState(0);
-  const [manualMotorId, setManualMotorId] = useState(1);
-  const [manualMasterId, setManualMasterId] = useState('0');
+  const [manualMotorIdInput, setManualMotorIdInput] = useState('0x01');
+  const [manualMasterId, setManualMasterId] = useState('0x00');
 
   // Target write state
   const [editOut, setEditOut] = useState(0);
@@ -161,31 +163,43 @@ export const SidebarApp: React.FC = () => {
   return (
     <div className="sb-root">
       {/* Top Brand Toolbar (EmberProbe Style) */}
-      <div className="sb-toolbar">
-        <div className="sb-mark">MP</div>
-        <strong>MotorProbe</strong>
-        <span className="sb-version">v{APP_VERSION}</span>
-        <button
-          type="button"
-          className="sb-lang"
-          onClick={() => postToHost({ type: 'setLang', lang: lang === 'zh' ? 'en' : 'zh' })}
-          title="切换语言 / Switch Language"
-        >
-          {lang === 'zh' ? '中' : 'EN'}
-        </button>
-        <span className={`status-dot ${dotClass}`} title={connected ? state?.busName : '未连接'} />
-      </div>
-
-      {/* Single-Slot Priority Notice Area */}
-      {notices[0] && (
-        <div style={{ padding: '4px 9px 0' }}>
-          <NoticeBanner
-            notice={notices[0]}
-            actionLabel={tripped && notices[0].area === 'safety' ? tr(lang, 'sb.unlock') : undefined}
-            onAction={tripped ? () => postEngine({ type: 'resetSafety' }) : undefined}
-          />
+      <div className="sb-sticky-top">
+        <div className="sb-toolbar">
+          <div className="sb-mark">MP</div>
+          <strong>MotorProbe</strong>
+          <span className="sb-version">v{APP_VERSION}</span>
+          <button
+            type="button"
+            className="sb-lang"
+            onClick={() => postToHost({ type: 'setLang', lang: lang === 'zh' ? 'en' : 'zh' })}
+            title="切换语言 / Switch Language"
+          >
+            {lang === 'zh' ? '中' : 'EN'}
+          </button>
+          {connected && (
+            <button
+              type="button"
+              className="ep-btn ghost mini compact-pill"
+              onClick={handleConnectToggle}
+              title="断开当前 CAN 总线连接"
+            >
+              断开总线
+            </button>
+          )}
+          <span className={`status-dot ${dotClass}`} title={connected ? state?.busName : '未连接'} />
         </div>
-      )}
+
+        {/* Single-Slot Priority Notice Area */}
+        {notices[0] && (
+          <div style={{ padding: '4px 9px 4px' }}>
+            <NoticeBanner
+              notice={notices[0]}
+              actionLabel={tripped && notices[0].area === 'safety' ? tr(lang, 'sb.unlock') : undefined}
+              onAction={tripped ? () => postEngine({ type: 'resetSafety' }) : undefined}
+            />
+          </div>
+        )}
+      </div>
 
       {/* 1. Bus Connection Accordion */}
       <details className="sb-section" open>
@@ -306,7 +320,7 @@ export const SidebarApp: React.FC = () => {
         <div className="hero-grid-2">
           <button
             type="button"
-            className="ep-btn"
+            className={`ep-btn ${active ? 'secondary' : ''}`}
             disabled={!connected || !drv}
             onClick={() => postEngine({ type: 'enable' })}
           >
@@ -314,7 +328,7 @@ export const SidebarApp: React.FC = () => {
           </button>
           <button
             type="button"
-            className="ep-btn secondary"
+            className={`ep-btn ${active ? '' : 'secondary'}`}
             disabled={!connected || !drv}
             onClick={() => postEngine({ type: 'disable' })}
           >
@@ -426,7 +440,9 @@ export const SidebarApp: React.FC = () => {
                   setManualModelIdx(idx);
                   const def = MANUAL_MODELS[idx];
                   if (def) {
-                    setManualMotorId((cur) => Math.max(def.idMin, Math.min(def.idMax, cur)));
+                    const parsed = parseIdInput(manualMotorIdInput) ?? def.idMin;
+                    const clamped = Math.max(def.idMin, Math.min(def.idMax, parsed));
+                    setManualMotorIdInput(def.protocol === 'dm' ? formatHexId(clamped) : String(clamped));
                   }
                 }}
               >
@@ -438,15 +454,13 @@ export const SidebarApp: React.FC = () => {
               </select>
               <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
                 <span style={{ fontSize: 10.5 }}>ID</span>
-                <NumericInput
+                <input
+                  type="text"
                   className="ep-input mono-num"
-                  style={{ width: 48 }}
-                  min={MANUAL_MODELS[manualModelIdx]?.idMin ?? 1}
-                  max={MANUAL_MODELS[manualModelIdx]?.idMax ?? 127}
-                  step={1}
-                  integer
-                  value={manualMotorId}
-                  onValueChange={setManualMotorId}
+                  style={{ width: 56 }}
+                  placeholder="0x01/1"
+                  value={manualMotorIdInput}
+                  onChange={(e) => setManualMotorIdInput(e.target.value)}
                 />
                 {MANUAL_MODELS[manualModelIdx]?.protocol === 'dm' && (
                   <>
@@ -454,7 +468,7 @@ export const SidebarApp: React.FC = () => {
                     <input
                       type="text"
                       className="ep-input mono-num"
-                      style={{ width: 48 }}
+                      style={{ width: 54 }}
                       value={manualMasterId}
                       onChange={(e) => setManualMasterId(e.target.value)}
                     />
@@ -467,7 +481,8 @@ export const SidebarApp: React.FC = () => {
                   onClick={() => {
                     const m = MANUAL_MODELS[manualModelIdx];
                     const mst = m.protocol === 'dm' ? (parseHexStrict(manualMasterId) ?? 0) : 0;
-                    const clampedId = Math.max(m.idMin, Math.min(m.idMax, manualMotorId));
+                    const parsedId = parseIdInput(manualMotorIdInput) ?? m.idMin;
+                    const clampedId = Math.max(m.idMin, Math.min(m.idMax, parsedId));
                     postEngine({
                       type: 'selectMotor',
                       spec: {
@@ -487,16 +502,20 @@ export const SidebarApp: React.FC = () => {
           )}
 
           {scanEntries.map((e, idx) => {
-            const cIdx = candChoices[idx] ?? 0;
-            const [curModel, curId] = e.candidates[cIdx] ?? [e.model, e.motorId];
             const isSelected =
-              drv?.protocol === e.protocol && drv?.model === curModel && drv?.motorId === curId;
+              drv?.protocol === e.protocol &&
+              drv?.motorId === e.motorId &&
+              (e.protocol !== 'dm' || drv?.masterId === (e.masterId ?? 0));
+            const drvMatchIdx = isSelected && drv ? e.candidates.findIndex(([cm]) => cm === drv.model) : -1;
+            const cIdx = drvMatchIdx >= 0 ? drvMatchIdx : candChoices[idx] ?? 0;
+            const [curModel, curId] = e.candidates[cIdx] ?? [e.model, e.motorId];
             return (
               <div
                 key={`${e.protocol}-${e.fbId}-${e.motorId}`}
                 className={`channel-card ${isSelected ? 'selected' : ''}`}
-                style={{ cursor: active ? 'default' : 'pointer' }}
-                onClick={() => !active && selectScanEntry(e, idx)}
+                style={{ cursor: 'pointer' }}
+                onClick={() => selectScanEntry(e, idx)}
+                title={active ? '电机使能中，切换前需先失能' : '点击切换到此电机'}
               >
                 <span className={`status-dot ${isSelected ? 'on' : ''}`} />
                 <div className="channel-copy">
@@ -504,22 +523,36 @@ export const SidebarApp: React.FC = () => {
                     <select
                       className="ep-select"
                       style={{ fontSize: 11, padding: '1px 4px', marginBottom: 2 }}
+                      aria-label="切换同协议型号名称"
+                      disabled={active}
                       value={cIdx}
                       onClick={(ev) => ev.stopPropagation()}
                       onChange={(ev) => {
                         const nextIdx = Number(ev.target.value);
                         setCandChoices((p) => ({ ...p, [idx]: nextIdx }));
+                        const [nextModel, nextId] = e.candidates[nextIdx] ?? [e.model, e.motorId];
+                        if (isSelected && !active) {
+                          postEngine({
+                            type: 'selectMotor',
+                            spec: {
+                              protocol: e.protocol,
+                              model: nextModel,
+                              motorId: nextId,
+                              masterId: e.masterId ?? 0,
+                            },
+                          });
+                        }
                       }}
                     >
                       {e.candidates.map(([cm, cid], ci) => (
-                        <option key={cm} value={ci}>
-                          {cm} (ID {cid})
+                        <option key={`${cm}-${cid}`} value={ci}>
+                          {cm} (ID {cid} / {formatHexId(cid)})
                         </option>
                       ))}
                     </select>
                   ) : (
                     <strong>
-                      {curModel} · ID {curId}
+                      {curModel} · ID {curId} ({formatHexId(curId)})
                     </strong>
                   )}
                   <small>{e.evidence}</small>
@@ -531,28 +564,85 @@ export const SidebarApp: React.FC = () => {
             );
           })}
 
-          {drv && (
+          {drv && (() => {
+            const heroModels = MANUAL_MODELS.filter(
+              (m) => m.protocol === drv.protocol && drv.motorId >= m.idMin && drv.motorId <= m.idMax,
+            ).map((m) => m.model);
+            if (!heroModels.includes(drv.model)) {
+              heroModels.unshift(drv.model);
+            }
+            return (
             <div className="motor-hero">
               <div className="motor-hero-banner">
                 <div>
-                  <div className="motor-hero-title">{drv.model}</div>
+                  {heroModels.length > 1 ? (
+                    <select
+                      className="ep-select motor-hero-select"
+                      aria-label="切换当前电机型号名称"
+                      disabled={active}
+                      title={active ? '请先失能再切换型号名称' : '切换同协议组电机型号名称'}
+                      value={drv.model}
+                      onChange={(ev) => {
+                        const nextModel = ev.target.value;
+                        const matchIdx = scanEntries.findIndex(
+                          (e) =>
+                            e.protocol === drv.protocol &&
+                            e.motorId === drv.motorId &&
+                            (e.protocol !== 'dm' || (e.masterId ?? 0) === drv.masterId),
+                        );
+                        if (matchIdx >= 0) {
+                          const ci = scanEntries[matchIdx].candidates.findIndex(([cm]) => cm === nextModel);
+                          if (ci >= 0) {
+                            setCandChoices((p) => ({ ...p, [matchIdx]: ci }));
+                          }
+                        }
+                        postEngine({
+                          type: 'selectMotor',
+                          spec: {
+                            protocol: drv.protocol,
+                            model: nextModel,
+                            motorId: drv.motorId,
+                            masterId: drv.masterId,
+                          },
+                        });
+                      }}
+                    >
+                      {heroModels.map((mName) => (
+                        <option key={mName} value={mName}>
+                          {mName}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="motor-hero-title">{drv.model}</div>
+                  )}
                   <div className="motor-hero-sub">
                     {drv.protocol === 'dm'
-                      ? `ID ${drv.motorId} · Master 0x${drv.masterId.toString(16).toUpperCase()}`
+                      ? `ID ${drv.motorId} (${formatHexId(drv.motorId)}) · Master ${formatHexId(drv.masterId)} (${drv.masterId})`
                       : `ID ${drv.motorId} · ${drv.protocol === 'gd' ? '扩展帧 FB' : 'FB'} 0x${drv.fbId.toString(16).toUpperCase()}`}
                   </div>
                 </div>
-                <span className="ep-tag accent">
-                  {drv.protocol === 'gd'
-                    ? '协议量程'
-                    : !drv.caps.registers
-                      ? drv.protocol === 'dm'
-                        ? '默认量程'
-                        : '固定量程'
-                      : state?.limitsOk
-                        ? '量程就绪'
-                        : '读量程中'}
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4, flex: 'none' }}>
+                  <span className="ep-tag accent">
+                    {drv.protocol === 'gd'
+                      ? '协议量程'
+                      : !drv.caps.registers
+                        ? drv.protocol === 'dm'
+                          ? '默认量程'
+                          : '固定量程'
+                        : state?.limitsOk
+                          ? '量程就绪'
+                          : '读量程中'}
+                  </span>
+                  <button
+                    type="button"
+                    className="ep-btn ghost mini compact-pill"
+                    onClick={() => postEngine({ type: 'selectMotor', spec: null })}
+                    title={active ? '请先失能再断开当前电机' : '取消绑定当前电机，方便切换到其它电机'}
+                  >
+                    断开
+                  </button>
+                </div>
               </div>
               <div className="chip-stats">
                 <div className="chip-stat">
@@ -569,7 +659,8 @@ export const SidebarApp: React.FC = () => {
                 </div>
               </div>
             </div>
-          )}
+            );
+          })()}
         </div>
       </details>
 

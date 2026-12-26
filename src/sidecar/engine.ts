@@ -31,13 +31,16 @@ import { Supervisor } from './control/safety';
 import { Driver, Feedback, FrameTuple, maxTemp } from './drivers/base';
 import { makeDriver } from './drivers/catalog';
 import { guessModels } from './drivers/dji';
-import { DmDriver } from './drivers/dm';
-import { gdMotorFromStatus, GD_LIMITS, GD_MODEL, GdDriver, parseGdModelReply } from './drivers/gd';
+import { DmDriver, DM_MODELS } from './drivers/dm';
+import { gdMotorFromStatus, GD_LIMITS, GD_MODEL, GD_MODELS, GdDriver, parseGdModelReply } from './drivers/gd';
 import * as P from './drivers/dmProtocol';
 import { DemoBus } from './sim/demo';
 
 const LIMIT_RIDS = [0x15, 0x16, 0x17] as const;
 const EMIT_HZ = 30;
+const DM_IDLE_POLL_HZ = 50;
+const CONFIG_COOLDOWN_SEC = 0.004;
+const SAVE_TIMEOUT_SEC = 0.35;
 const BLOCK_TIP = '电机使能中，请先失能';
 
 interface ConfigReq {
@@ -47,8 +50,12 @@ interface ConfigReq {
   frame: Uint8Array;
   tries: number;
   deadline: number;
+  timeoutSec?: number;
   replyMasterIds?: number[];
-  onSuccess?: () => void;
+  expectedMotorIds?: number[];
+  abortGroup?: string;
+  onSuccess?: (rep: P.ConfigReply) => void;
+  onFail?: () => boolean | void;
 }
 
 interface ScanJob {
@@ -101,8 +108,11 @@ export class Engine {
   private targetMit: MitCommand = { ...ZERO_MIT };
   private lastOut = Number.NaN;
   private swEn = false;
+  private dmEn = false;
+  private enableConfirmUntil = 0;
   private reqs: ConfigReq[] = [];
   private pending: ConfigReq | null = null;
+  private disableConfirm: { until: number; nextRetry: number; retriesLeft: number; gotRx: boolean } | null = null;
   private limVals = new Map<number, number>();
   private scan: ScanJob | null = null;
   private rawPeriodic: RawPeriodicJob | null = null;
@@ -119,6 +129,8 @@ export class Engine {
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
   private timerEnabled = false;
   private nextTx = 0;
+  private nextIdleTx = 0;
+  private configQuietUntil = 0;
   private nextEmit = 0;
   private nextBusCheck = 0;
   private nextLiveSysid = 0;
@@ -146,7 +158,7 @@ export class Engine {
   get active(): boolean {
     const d = this.driver;
     if (!d) return false;
-    if (d.caps.enableCmd) return this.motorCode === P.CODE_ENABLED;
+    if (d.caps.enableCmd) return this.dmEn;
     return this.swEn;
   }
 
@@ -165,7 +177,7 @@ export class Engine {
   }
 
   private configBlocked(): boolean {
-    return this.isDm() && this.motorCode === P.CODE_ENABLED;
+    return this.isDm() && this.dmEn;
   }
 
   private notice(level: 'info' | 'warning' | 'error' | 'success', area: string, text: string): void {
@@ -260,9 +272,12 @@ export class Engine {
     this.lastFb = null;
     this.latestSample = null;
     this.swEn = false;
+    this.dmEn = false;
+    this.enableConfirmUntil = 0;
     this.sending = false;
     this.reqs = [];
     this.pending = null;
+    this.disableConfirm = null;
     this.scan = null;
     this.rawPeriodic = null;
     this.busStatus = '未连接';
@@ -524,6 +539,7 @@ export class Engine {
       this.notice('warning', 'motors', '请先失能/停止当前电机再切换');
       return;
     }
+    const prevDriver = this.driver;
     this.rawPeriodic = null;
     this.abortRun('切换电机');
     this.driver = driver;
@@ -531,11 +547,16 @@ export class Engine {
     this.lastFb = null;
     this.latestSample = null;
     this.swEn = false;
+    this.dmEn = false;
+    this.enableConfirmUntil = 0;
     this.lastOut = Number.NaN;
     this.targetOut = 0.0;
     this.targetMit = { ...ZERO_MIT };
     this.reqs = [];
     this.pending = null;
+    this.disableConfirm = null;
+    this.configQuietUntil = 0;
+    this.nextIdleTx = 0;
     this.latencies.length = 0;
     this.velHistory = [];
     this.velLastPos = null;
@@ -548,8 +569,21 @@ export class Engine {
       }
       this.sending = true;
       if (driver instanceof DmDriver && driver.caps.registers) {
-        driver.invalidateLimits();
-        this.queueLimitReads();
+        if (
+          prevDriver instanceof DmDriver &&
+          prevDriver.canRegisters &&
+          prevDriver.ready &&
+          prevDriver.motorId === driver.motorId &&
+          prevDriver.masterId === driver.masterId
+        ) {
+          driver.setLimits(prevDriver.lim.pMax, prevDriver.lim.vMax, prevDriver.lim.tMax);
+          this.limVals.set(0x15, prevDriver.lim.pMax);
+          this.limVals.set(0x16, prevDriver.lim.vMax);
+          this.limVals.set(0x17, prevDriver.lim.tMax);
+        } else {
+          driver.invalidateLimits();
+          this.queueLimitReads();
+        }
       }
       this.notice('info', 'motors', `已选择电机：${driver.title()}`);
     } else {
@@ -637,7 +671,10 @@ export class Engine {
     if (!this.sending) {
       this.sending = true;
     }
+    this.disableConfirm = null;
     if (d.caps.enableCmd) {
+      this.dmEn = true;
+      this.enableConfirmUntil = nowSec() + 0.08;
       if (this.sendAll(d.enableFrames())) {
         this.notice('success', 'control', '已发送使能指令 (FC)');
       }
@@ -655,10 +692,12 @@ export class Engine {
     this.targetOut = 0.0;
     this.targetMit = { ...ZERO_MIT };
     if (d.caps.enableCmd) {
-      this.sendAll(d.stopFrames());
-      if (this.sendAll(d.disableFrames()) && this.motorCode === P.CODE_ENABLED) {
-        this.motorCode = P.CODE_DISABLED;
-      }
+      const now = nowSec();
+      this.dmEn = false;
+      this.enableConfirmUntil = 0;
+      this.motorCode = P.CODE_DISABLED;
+      this.disableConfirm = { until: now + 0.14, nextRetry: now + 0.025, retriesLeft: 3, gotRx: false };
+      this.sendAll(d.disableFrames());
       this.notice('info', 'control', '已发送失能指令 (FD)');
     } else {
       this.swEn = false;
@@ -828,8 +867,31 @@ export class Engine {
     }
   }
 
+  private syncDmIds(newMotorId: number, newMasterId: number): DmDriver | null {
+    if (!(this.driver instanceof DmDriver)) return null;
+    const oldDrv = this.driver;
+    const nextDrv = makeDriver('dm', oldDrv.model, newMotorId, newMasterId) as DmDriver;
+    if (oldDrv.ready) {
+      nextDrv.setLimits(oldDrv.lim.pMax, oldDrv.lim.vMax, oldDrv.lim.tMax);
+    }
+    this.driver = nextDrv;
+    this.safety.setWrapSpan(nextDrv.wrapSpan);
+    for (const r of this.reqs) {
+      if (r.frame.length >= 2) {
+        r.frame[0] = newMotorId & 0xff;
+        r.frame[1] = (newMotorId >> 8) & 0xff;
+      }
+    }
+    this.emitState(nowSec());
+    return nextDrv;
+  }
+
   doReadReg(rid: number): void {
     if (!this.isDm() || !this.driver || !this.driver.caps.registers) return;
+    if (this.configBlocked()) {
+      this.emit({ type: 'regResult', kind: 'read', rid, value: null, error: BLOCK_TIP });
+      return;
+    }
     if (this.reqs.some((r) => r.kind === 'read' && r.rid === rid)) return;
     const reg = P.REG_BY_RID.get(rid);
     this.reqs.push({
@@ -852,6 +914,80 @@ export class Engine {
     }
     if (this.configBlocked()) {
       this.emit({ type: 'regResult', kind: 'write', rid, value: null, error: BLOCK_TIP });
+      return;
+    }
+    const oldDrv = this.driver as DmDriver;
+    const oldMotorId = oldDrv.motorId;
+    const oldMasterId = oldDrv.masterId;
+    if (rid === 0x07) {
+      const nextMaster = Math.trunc(value);
+      if (!Number.isFinite(value) || nextMaster < 0 || nextMaster > 0x7fe) {
+        this.emit({ type: 'regResult', kind: 'write', rid, value: null, error: 'Master ID 范围应为 0x0 ~ 0x7FE' });
+        return;
+      }
+      const frame = P.writeRegFrame(oldMotorId, 0x07, 'u', nextMaster);
+      const masterChoices = oldMasterId === nextMaster ? [oldMasterId] : [oldMasterId, nextMaster];
+      this.reqs.push({
+        kind: 'write',
+        rid,
+        typ: 'u',
+        frame,
+        tries: 0,
+        deadline: 0,
+        replyMasterIds: masterChoices,
+        onSuccess: () => {
+          const curDrv = this.driver instanceof DmDriver ? this.driver : oldDrv;
+          this.syncDmIds(curDrv.motorId, nextMaster);
+          this.notice('success', 'regs', `已写入 Master ID = 0x${nextMaster.toString(16).toUpperCase()}`);
+        },
+      });
+      return;
+    }
+    if (rid === 0x08) {
+      const nextMotor = Math.trunc(value);
+      if (!Number.isFinite(value) || nextMotor < 1 || nextMotor > 127) {
+        this.emit({ type: 'regResult', kind: 'write', rid, value: null, error: '电机 CAN ID 范围应为 1 ~ 127' });
+        return;
+      }
+      const frame = P.writeRegFrame(oldMotorId, 0x08, 'u', nextMotor);
+      const motorChoices = oldMotorId === nextMotor ? [oldMotorId] : [oldMotorId, nextMotor];
+      this.reqs.push({
+        kind: 'write',
+        rid,
+        typ: 'u',
+        frame,
+        tries: 0,
+        deadline: 0,
+        expectedMotorIds: motorChoices,
+        onSuccess: (rep) => {
+          const curDrv = this.driver instanceof DmDriver ? this.driver : oldDrv;
+          if (nextMotor === oldMotorId) return;
+          if (rep.motorId === nextMotor) {
+            this.syncDmIds(nextMotor, curDrv.masterId);
+            this.notice('success', 'regs', `已写入电机 ID = ${nextMotor}（立即生效，请记得保存到 Flash）`);
+            return;
+          }
+          // Some firmware versions echo the old ID in D[0..1] even after switching RAM ID;
+          // probe 0x08 on nextMotor so subsequent reads/saves always target the live ID.
+          this.reqs.unshift({
+            kind: 'read',
+            rid: 0x08,
+            typ: 'u',
+            frame: P.readRegFrame(nextMotor, 0x08),
+            tries: 0,
+            deadline: 0,
+            onSuccess: () => {
+              const latestDrv = this.driver instanceof DmDriver ? this.driver : curDrv;
+              this.syncDmIds(nextMotor, latestDrv.masterId);
+              this.notice('success', 'regs', `已写入电机 ID = ${nextMotor}（请记得保存到 Flash）`);
+            },
+            onFail: () => {
+              this.notice('info', 'regs', `已写入电机 ID = ${nextMotor}，请点击「保存到 Flash」并断电重启后重扫`);
+              return true;
+            },
+          });
+        },
+      });
       return;
     }
     try {
@@ -881,6 +1017,7 @@ export class Engine {
       frame: P.saveFrame(this.driver.motorId),
       tries: 0,
       deadline: 0,
+      timeoutSec: SAVE_TIMEOUT_SEC,
     });
   }
 
@@ -894,8 +1031,36 @@ export class Engine {
     const oldMotorId = oldDrv.motorId;
     const oldMasterId = oldDrv.masterId;
     const masterChoices = oldMasterId === newMasterId ? [oldMasterId] : [oldMasterId, newMasterId];
-    this.reqs.push(
-      {
+    const motorChoices = oldMotorId === newMotorId ? [oldMotorId] : [oldMotorId, newMotorId];
+    const group = `changeIds:${Date.now()}`;
+    let liveMasterId = oldMasterId;
+    let ackedNewMotorId = newMotorId === oldMotorId;
+
+    const completeIdChange = (finalMotorId: number): void => {
+      const nextDrv = makeDriver('dm', oldDrv.model, finalMotorId, newMasterId) as DmDriver;
+      if (oldDrv.ready) {
+        nextDrv.setLimits(oldDrv.lim.pMax, oldDrv.lim.vMax, oldDrv.lim.tMax);
+      }
+      this.doSetDriver(nextDrv);
+      this.doReadReg(0x07);
+      this.doReadReg(0x08);
+      if (finalMotorId === newMotorId) {
+        this.notice(
+          'success',
+          'regs',
+          `已写入新 ID=${newMotorId}、Master=0x${newMasterId.toString(16).toUpperCase()} 并保存到 Flash`,
+        );
+      } else {
+        this.notice(
+          'success',
+          'regs',
+          `已写入新 ID=${newMotorId}、Master=0x${newMasterId.toString(16).toUpperCase()} 并保存到 Flash（需断电重启后新 ID 生效）`,
+        );
+      }
+    };
+
+    if (newMasterId !== oldMasterId) {
+      this.reqs.push({
         kind: 'write',
         rid: 0x07,
         typ: 'u',
@@ -903,8 +1068,18 @@ export class Engine {
         tries: 0,
         deadline: 0,
         replyMasterIds: masterChoices,
-      },
-      {
+        abortGroup: group,
+        onSuccess: () => {
+          liveMasterId = newMasterId;
+        },
+        onFail: () => {
+          this.notice('error', 'regs', '写入 Master ID (0x07) 失败，已中止修改 ID');
+        },
+      });
+    }
+
+    if (newMotorId !== oldMotorId) {
+      this.reqs.push({
         kind: 'write',
         rid: 0x08,
         typ: 'u',
@@ -912,35 +1087,65 @@ export class Engine {
         tries: 0,
         deadline: 0,
         replyMasterIds: masterChoices,
-      },
-      {
-        kind: 'save',
-        rid: 0,
-        typ: 'u',
-        frame: P.saveFrame(newMotorId),
-        tries: 0,
-        deadline: 0,
-        replyMasterIds: masterChoices,
-        onSuccess: () => {
-          const nextDrv = makeDriver('dm', oldDrv.model, newMotorId, newMasterId) as DmDriver;
-          if (oldDrv.ready) {
-            nextDrv.setLimits(oldDrv.lim.pMax, oldDrv.lim.vMax, oldDrv.lim.tMax);
+        expectedMotorIds: motorChoices,
+        abortGroup: group,
+        onSuccess: (rep) => {
+          if (rep.motorId === newMotorId) {
+            ackedNewMotorId = true;
           }
-          this.doSetDriver(nextDrv);
-          this.notice(
-            'success',
-            'regs',
-            `已写入新 ID=${newMotorId}、Master=0x${newMasterId.toString(16).toUpperCase()} 并保存到 Flash`,
-          );
         },
+        onFail: () => {
+          if (liveMasterId !== oldMasterId) {
+            this.syncDmIds(oldMotorId, liveMasterId);
+          }
+          this.notice('error', 'regs', '写入电机 ID (0x08) 失败，已中止保存');
+        },
+      });
+    }
+
+    this.reqs.push({
+      kind: 'save',
+      rid: 0,
+      typ: 'u',
+      frame: P.saveFrame(newMotorId),
+      tries: 0,
+      deadline: 0,
+      timeoutSec: SAVE_TIMEOUT_SEC,
+      replyMasterIds: masterChoices,
+      abortGroup: group,
+      onSuccess: () => completeIdChange(newMotorId),
+      onFail: () => {
+        // If firmware keeps oldMotorId active until power cycle, retry save once on oldMotorId.
+        if (!ackedNewMotorId && newMotorId !== oldMotorId) {
+          this.reqs.unshift({
+            kind: 'save',
+            rid: 0,
+            typ: 'u',
+            frame: P.saveFrame(oldMotorId),
+            tries: 0,
+            deadline: 0,
+            timeoutSec: SAVE_TIMEOUT_SEC,
+            replyMasterIds: masterChoices,
+            onSuccess: () => completeIdChange(oldMotorId),
+            onFail: () => {
+              this.syncDmIds(oldMotorId, liveMasterId);
+              this.notice('error', 'regs', '新 ID 已写入 RAM，但保存到 Flash (AA 01) 失败，请手动重试保存');
+            },
+          });
+          return true;
+        }
+        this.syncDmIds(ackedNewMotorId ? newMotorId : oldMotorId, liveMasterId);
+        this.notice('error', 'regs', '新 ID 已写入 RAM，但保存到 Flash (AA 01) 超时无应答，请手动点击「保存到 Flash」');
+        return false;
       },
-    );
+    });
   }
 
   private finishReq(d: Uint8Array): void {
     const p = this.pending;
     if (!p) return;
     this.pending = null;
+    this.configQuietUntil = nowSec() + CONFIG_COOLDOWN_SEC;
     const rep = P.parseConfigReply(d);
     if (!rep) return;
     const val = p.kind === 'save' ? true : P.decodeValue(p.typ, rep.raw4);
@@ -948,35 +1153,44 @@ export class Engine {
       this.onLimitValue(p.rid, val);
     }
     this.emit({ type: 'regResult', kind: p.kind, rid: p.rid, value: val, error: '' });
-    p.onSuccess?.();
+    p.onSuccess?.(rep);
   }
 
   private serviceConfig(now: number): void {
     const p = this.pending;
     if (p !== null) {
       if (now >= p.deadline) {
+        const timeout = p.timeoutSec ?? this.reqTimeout;
         if (p.tries <= this.reqRetries) {
           p.tries += 1;
-          p.deadline = now + this.reqTimeout;
+          p.deadline = now + timeout;
           this.sendFrame(P.CONFIG_ID, p.frame);
         } else {
           this.pending = null;
-          if (p.kind === 'read' && (LIMIT_RIDS as readonly number[]).includes(p.rid)) {
-            this.notice(
-              'error',
-              'regs',
-              `量程寄存器 0x${p.rid.toString(16).toUpperCase().padStart(2, '0')} 读取超时，禁止使能（可在参数页重读）`,
-            );
+          this.configQuietUntil = now + CONFIG_COOLDOWN_SEC;
+          const suppressError = p.onFail?.() === true;
+          if (p.abortGroup) {
+            this.reqs = this.reqs.filter((r) => r.abortGroup !== p.abortGroup);
           }
-          this.emit({ type: 'regResult', kind: p.kind, rid: p.rid, value: null, error: '超时无应答' });
+          if (!suppressError) {
+            if (p.kind === 'read' && (LIMIT_RIDS as readonly number[]).includes(p.rid)) {
+              this.notice(
+                'error',
+                'regs',
+                `量程寄存器 0x${p.rid.toString(16).toUpperCase().padStart(2, '0')} 读取超时，禁止使能（可在参数页重读）`,
+              );
+            }
+            this.emit({ type: 'regResult', kind: p.kind, rid: p.rid, value: null, error: '超时无应答' });
+          }
         }
       }
       return;
     }
-    if (this.reqs.length > 0 && this.scan === null && !this.configBlocked()) {
+    if (this.reqs.length > 0 && this.scan === null && !this.configBlocked() && this.disableConfirm === null) {
       const next = this.reqs.shift()!;
+      const timeout = next.timeoutSec ?? this.reqTimeout;
       next.tries = 1;
-      next.deadline = now + this.reqTimeout;
+      next.deadline = now + timeout;
       this.pending = next;
       this.sendFrame(P.CONFIG_ID, next.frame);
     }
@@ -1036,7 +1250,8 @@ export class Engine {
         d.length === 8 &&
         f.canId !== P.CONFIG_ID &&
         !(f.canId >= 0x201 && f.canId <= 0x20b) &&
-        !P.CONFIG_CMDS.includes(d[2])
+        !P.CONFIG_CMDS.includes(d[2]) &&
+        (d[0] & 0x0f) === (cur & 0x0f)
       ) {
         s.dm.set(cur, [f.canId, new Uint8Array(d)]);
       }
@@ -1171,20 +1386,24 @@ export class Engine {
       });
     }
 
+    const dmModelOrder = Object.keys(DM_MODELS);
     for (const mid of [...s.dm.keys()].sort((a, b) => a - b)) {
       const [cid, d] = s.dm.get(mid)!;
       const hasMode = s.pres.get(`${mid}:10`) ?? false; // 0x0A
       const hasVbus = s.pres.get(`${mid}:60`) ?? false; // 0x3C
       let model = '达妙/HM 通用';
       let ev = '特征不足';
+      let order: string[] = ['达妙/HM 通用', ...dmModelOrder.filter((m) => m !== '达妙/HM 通用')];
       if (!s.identify) {
         ev = '0xCC 有应答';
       } else if (hasMode) {
         model = 'DM-J8009P';
-        ev = '有 CTRL_MODE(0x0A) → 达妙';
+        ev = '有 CTRL_MODE(0x0A) → 达妙（可下拉改具体型号）';
+        order = ['DM-J8009P', ...dmModelOrder.filter((m) => m !== 'DM-J8009P')];
       } else if (hasVbus) {
         model = 'HM9816G9';
         ev = '有 v_bus(0x3C)、无 CTRL_MODE → HM';
+        order = ['HM9816G9', '达妙/HM 通用', ...dmModelOrder.filter((m) => m !== 'HM9816G9' && m !== '达妙/HM 通用')];
       }
       found.push({
         protocol: 'dm',
@@ -1192,20 +1411,22 @@ export class Engine {
         motorId: mid,
         masterId: cid,
         fbId: cid,
-        candidates: [[model, mid]],
+        candidates: order.map((m) => [m, mid] as [string, number]),
         evidence: `0xCC 应答 ID 0x${cid.toString(16).toUpperCase()}；${ev}`,
         code: d[0] >> 4,
       });
     }
 
     for (const motorId of [...s.gd.keys()].sort((a, b) => a - b)) {
+      const detected = s.gd.get(motorId) ?? GD_MODEL;
+      const gdOrder = [detected, ...GD_MODELS.filter((m) => m !== detected)];
       found.push({
         protocol: 'gd',
-        model: s.gd.get(motorId) ?? GD_MODEL,
+        model: detected,
         motorId,
         masterId: null,
         fbId: 0x10000 | (motorId << 8),
-        candidates: [[s.gd.get(motorId) ?? GD_MODEL, motorId]],
+        candidates: gdOrder.map((m) => [m, motorId] as [string, number]),
         evidence: `扩展帧 0x${(0x10000 | (motorId << 8)).toString(16).toUpperCase()} 应答 0x0E 状态`,
       });
     }
@@ -1349,7 +1570,7 @@ export class Engine {
       this.isDm() &&
       this.driver &&
       (p.replyMasterIds ? p.replyMasterIds.includes(f.canId) : f.canId === this.driver.masterId) &&
-      P.matchesRequest(d, p.frame)
+      P.matchesRequest(d, p.frame, p.expectedMotorIds)
     ) {
       this.finishReq(d);
       return;
@@ -1376,15 +1597,30 @@ export class Engine {
     }
     if (drv.caps.statusCode) {
       if (this.motorCode !== -1 && drv.isFault(fb.code)) {
+        this.dmEn = false;
         this.safety.trip(`电机报告 ${drv.codeText(fb.code)}`);
         if (this.motorCode !== fb.code) {
           this.notice('error', 'control', `电机报告 ${drv.codeText(fb.code)}`);
         }
       }
-      if (fb.enabled === false && this.runObj !== null) {
-        this.abortRun('电机已退出使能');
+      if (fb.enabled === false && this.dmEn && f.t >= this.enableConfirmUntil) {
+        this.dmEn = false;
+        if (this.runObj !== null) {
+          this.abortRun('电机已退出使能');
+        }
       }
-      this.motorCode = fb.code;
+      if (this.disableConfirm !== null) {
+        this.disableConfirm.gotRx = true;
+        if (fb.code !== P.CODE_ENABLED) {
+          this.disableConfirm = null;
+          this.motorCode = fb.code;
+        } else {
+          // Ignore stale ERR=1 or ERR=1 healthy idle code while awaiting 0xFD confirmation
+          this.motorCode = P.CODE_DISABLED;
+        }
+      } else {
+        this.motorCode = fb.code;
+      }
     }
     this.lastFb = fb;
     this.lastFbT = f.t;
@@ -1442,12 +1678,42 @@ export class Engine {
     );
   }
 
+  private serviceDisable(now: number): void {
+    const dc = this.disableConfirm;
+    const d = this.driver;
+    if (!dc || !d || !d.caps.enableCmd) {
+      this.disableConfirm = null;
+      return;
+    }
+    if (now >= dc.until || dc.retriesLeft <= 0) {
+      const gotRx = dc.gotRx;
+      this.disableConfirm = null;
+      if (!gotRx) {
+        this.notice('warning', 'control', '失能指令未收到应答，请检查 CAN 连接');
+      }
+      this.emitState(now);
+      return;
+    }
+    if (now >= dc.nextRetry) {
+      dc.retriesLeft -= 1;
+      dc.nextRetry = now + 0.025;
+      this.sendAll(d.disableFrames());
+    }
+  }
+
   private tick(now: number): boolean {
     const d = this.driver;
     if (!d) return false;
+    if (this.disableConfirm !== null) return false;
     if (!this.active) {
       this.lastOut = Number.NaN;
-      if (this.scan === null && this.pending === null) {
+      if (this.scan === null && this.pending === null && this.reqs.length === 0) {
+        if (d.protocol === 'dm') {
+          if (now < this.configQuietUntil || now < this.nextIdleTx) {
+            return false;
+          }
+          this.nextIdleTx = now + 1.0 / DM_IDLE_POLL_HZ;
+        }
         const fr = d.idleFrames();
         if (fr.length && this.sendAll(fr)) {
           this.txT = now;
@@ -1531,6 +1797,8 @@ export class Engine {
     this.running = true;
     const now = nowSec();
     this.nextTx = now;
+    this.nextIdleTx = now;
+    this.configQuietUntil = 0;
     this.nextEmit = now;
     this.nextBusCheck = now + 1.0;
     this.rateT0 = now;
@@ -1564,6 +1832,11 @@ export class Engine {
     }
 
     const now = nowSec();
+    this.serviceDisable(now);
+    this.serviceRawPeriodic(now);
+    this.serviceConfig(now);
+    this.serviceScan(now);
+
     if (this.sending) {
       if (now >= this.nextTx) {
         const period = 1.0 / Math.max(1.0, this.rateHz);
@@ -1579,10 +1852,6 @@ export class Engine {
       this.nextTx = now;
       this.lastOut = Number.NaN;
     }
-
-    this.serviceRawPeriodic(now);
-    this.serviceConfig(now);
-    this.serviceScan(now);
 
     if (now >= this.nextBusCheck) {
       this.nextBusCheck = now + 1.0;
@@ -1659,7 +1928,12 @@ export class Engine {
       pcanError: this.pcanError,
       driver: d ? d.summary() : null,
       code,
-      codeText: d && d.caps.statusCode ? d.codeText(code) : '',
+      codeText:
+        d && d.caps.statusCode
+          ? !this.active && code === P.CODE_ENABLED
+            ? '待机'
+            : d.codeText(code)
+          : '',
       isFault: d !== null && d.caps.statusCode && code >= 0 && d.isFault(code),
       enabled: this.active,
       active: this.active,

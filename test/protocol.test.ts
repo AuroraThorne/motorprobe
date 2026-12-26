@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { formatHexId, parseIdInput } from '../src/shared/protocol';
 import * as P from '../src/sidecar/drivers/dmProtocol';
 
 const G9 = P.DEFAULT_LIMITS;
@@ -89,6 +90,21 @@ describe('dmProtocol bit-exact encoding/decoding', () => {
 
     const status = P.packStatus(1, 0, 0, 0, 0, 30, 30, G9);
     expect(P.matchesRequest(status, req)).toBe(false);
+
+    // Writing 0x08 (can_id) may return ACK carrying either oldMotorId or newMotorId in D[0..1]
+    const idWriteReq = P.writeRegFrame(1, 0x08, 'u', 4);
+    const idWriteAckNew = new Uint8Array([0x04, 0x00, 0x55, 0x08, ...P.encodeValue('u', 4)]);
+    expect(P.matchesRequest(idWriteAckNew, idWriteReq)).toBe(false);
+    expect(P.matchesRequest(idWriteAckNew, idWriteReq, [1, 4])).toBe(true);
+
+    // Real DM motors reply to AA 01 Flash save with a 4-byte frame [id_L, id_H, 0xAA, 0x01]
+    const saveReq = P.saveFrame(17);
+    const saveAck4 = new Uint8Array([0x11, 0x00, 0xaa, 0x01]);
+    expect(P.matchesRequest(saveAck4, saveReq)).toBe(true);
+    const saveParsed = P.parseConfigReply(saveAck4);
+    expect(saveParsed?.cmd).toBe(P.CMD_SAVE);
+    expect(saveParsed?.motorId).toBe(17);
+    expect(saveParsed?.sub).toBe(0x01);
   });
 
   it('has unique register RIDs and valid code text', () => {
@@ -99,5 +115,18 @@ describe('dmProtocol bit-exact encoding/decoding', () => {
     expect(P.isFault(1)).toBe(false);
     expect(P.isFault(8)).toBe(true);
     expect(P.codeText(8)).toContain('过压');
+  });
+
+  it('parses decimal and 0x hex motor IDs consistently', () => {
+    expect(parseIdInput('0x01')).toBe(1);
+    expect(parseIdInput('0x0B')).toBe(11);
+    expect(parseIdInput('0x11')).toBe(17);
+    expect(parseIdInput('17')).toBe(17);
+    expect(parseIdInput('1a')).toBe(26);
+    expect(parseIdInput('21', true)).toBe(0x21);
+    expect(parseIdInput('0x21', true)).toBe(0x21);
+    expect(parseIdInput('')).toBeNull();
+    expect(formatHexId(1)).toBe('0x01');
+    expect(formatHexId(17)).toBe('0x11');
   });
 });

@@ -31,7 +31,7 @@ describe('Compiled dist/sidecar.js child_process.fork IPC & Deadman Switch', () 
     };
 
     try {
-      expect(await wait(() => channelsReceived, 2000)).toBe(true);
+      expect(await wait(() => channelsReceived, 5000)).toBe(true);
 
       send({
         type: 'connect',

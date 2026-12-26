@@ -102,6 +102,8 @@ describe('Engine integration with 2 kHz DemoBus', () => {
       const dmJ8 = scanResult!.find((e) => e.protocol === 'dm' && e.motorId === 3);
       expect(dmJ8?.model).toBe('DM-J8009P');
       expect(dmJ8?.masterId).toBe(0x13);
+      expect(dmJ8?.candidates.map(([m]) => m)).toContain('DM-J4310-2EC');
+      expect(dmJ8?.candidates.map(([m]) => m)).toContain('DM-J4340-2EC');
 
       const djiFbIds = scanResult!.filter((e) => e.protocol === 'dji').map((e) => e.fbId).sort();
       expect(djiFbIds).toEqual([0x201, 0x202, 0x205, 0x206]);
@@ -334,6 +336,281 @@ describe('Engine integration with 2 kHz DemoBus', () => {
       expect(Number.isFinite(engine.lastFb!.vel)).toBe(true);
       expect(engine.lastFb!.vel).toBeGreaterThan(5);
       expect(engine.lastFb!.vel).toBeLessThan(20);
+    } finally {
+      engine.bus = null;
+    }
+  });
+
+  it('syncs direct 0x07/0x08 writes, handles new-ID ACK replies, and does not stall reads when enabled', async () => {
+    const regEvents: Array<{ kind: string; rid: number; value: unknown; error: string }> = [];
+    const engine = new Engine((ev) => {
+      if (ev.type === 'regResult') {
+        regEvents.push({ kind: ev.kind, rid: ev.rid, value: ev.value, error: ev.error });
+      }
+    });
+    const bus = new DemoBus();
+    try {
+      engine.connectBus(bus, '演示台');
+      engine.doSetDriver(makeDriver('dm', 'DM-J8009P', 3, 0x13));
+      expect(await waitUntil(() => engine.limitsOk && engine.lastFb !== null, 2000)).toBe(true);
+
+      // Direct register-table edits to 0x07 and 0x08 must update active IDs so subsequent read/save work
+      engine.doWriteReg(0x07, 0x25);
+      expect(await waitUntil(() => engine.driver?.masterId === 0x25, 1500)).toBe(true);
+
+      engine.doWriteReg(0x08, 9);
+      expect(await waitUntil(() => engine.driver?.motorId === 9, 1500)).toBe(true);
+
+      regEvents.length = 0;
+      engine.doReadReg(0x08);
+      engine.doSaveRegs();
+      expect(await waitUntil(() => regEvents.length >= 2, 1500)).toBe(true);
+      expect(regEvents.find((e) => e.kind === 'read' && e.rid === 0x08)?.value).toBe(9);
+      expect(regEvents.find((e) => e.kind === 'save')?.value).toBe(true);
+
+      // Attempting doReadReg while enabled should emit an immediate error instead of silently wedging reqs
+      engine.doEnable();
+      expect(await waitUntil(() => engine.active, 1000)).toBe(true);
+      regEvents.length = 0;
+      engine.doReadReg(0x08);
+      expect(regEvents).toHaveLength(1);
+      expect(regEvents[0].error).toContain('使能中');
+      expect(engine.buildState().queueCount).toBe(0);
+      engine.doDisable();
+      expect(await waitUntil(() => !engine.active, 1000)).toBe(true);
+    } finally {
+      engine.shutdown();
+    }
+  });
+
+  it('accepts newMotorId in 0x08 ACK and avoids 0xCC idle frames between queued 0x7FF requests', () => {
+    let motorId = 1;
+    let masterId = 0;
+    const txLog: Array<{ canId: number; data: number[] }> = [];
+    const rxQueue: Frame[] = [];
+    let t = 1.0;
+
+    const stubBus: CanBus = {
+      name: 'dm-echo-new-id',
+      bitrate: 1_000_000,
+      open() {},
+      close() {},
+      send(canId, data) {
+        txLog.push({ canId, data: [...data] });
+        if (canId !== 0x7ff || data.length !== 8) return;
+        const targetId = data[0] | (data[1] << 8);
+        if (targetId !== motorId) return;
+        const cmd = data[2];
+        const sub = data[3];
+        if (cmd === 0x33) {
+          const val = sub === 0x07 ? masterId : sub === 0x08 ? motorId : 10.0;
+          const typ = sub === 0x07 || sub === 0x08 ? 'u' : 'f';
+          const rep = new Uint8Array(8);
+          rep.set([motorId & 0xff, (motorId >> 8) & 0xff, 0x33, sub], 0);
+          const dv = new DataView(rep.buffer);
+          if (typ === 'u') dv.setUint32(4, val, true);
+          else dv.setFloat32(4, val, true);
+          rxQueue.push(createFrame(t, masterId, rep));
+        } else if (cmd === 0x55) {
+          const val = new DataView(data.buffer, data.byteOffset + 4, 4).getUint32(0, true);
+          if (sub === 0x07) masterId = val;
+          if (sub === 0x08) motorId = val; // updates motorId BEFORE echoing D[0..1]
+          const rep = new Uint8Array(8);
+          rep.set([motorId & 0xff, (motorId >> 8) & 0xff, 0x55, sub], 0);
+          rep.set(data.subarray(4, 8), 4);
+          rxQueue.push(createFrame(t, masterId, rep));
+        } else if (cmd === 0xaa && sub === 0x01) {
+          const rep = new Uint8Array(8);
+          rep.set([motorId & 0xff, (motorId >> 8) & 0xff, 0xaa, 0x01], 0);
+          rxQueue.push(createFrame(t, masterId, rep));
+        }
+      },
+      recvAll: () => rxQueue.splice(0, rxQueue.length),
+      statusText: () => 'OK',
+    };
+
+    const engine = new Engine(() => {});
+    try {
+      engine.bus = stubBus;
+      engine.doSetDriver(makeDriver('dm', 'DM-J8009P', 1, 0));
+      for (let i = 0; i < 6; i++) {
+        t += 0.002;
+        engine.stepOnce();
+      }
+      expect(engine.limitsOk).toBe(true);
+      txLog.length = 0;
+
+      engine.handleCommand({ type: 'changeMotorIds', newMotorId: 6, newMasterId: 0x16 });
+      for (let i = 0; i < 12; i++) {
+        t += 0.002;
+        engine.stepOnce();
+      }
+
+      expect(engine.driver?.motorId).toBe(6);
+      expect(engine.driver?.masterId).toBe(0x16);
+      // Verify no 0xCC state query was injected onto 0x7FF while queued config requests were running
+      const cmds = txLog.filter((f) => f.canId === 0x7ff).map((f) => f.data[2]);
+      expect(cmds).toEqual([0x55, 0x55, 0xaa, 0x33, 0x33, 0x33, 0x33, 0x33]);
+    } finally {
+      engine.bus = null;
+    }
+  });
+
+  it('retries 0xFD disable when first disable frame is dropped and ignores stale ERR=1 feedback', () => {
+    let enabled = false;
+    let dropFirstDisable = true;
+    let fdCount = 0;
+    const rxQueue: Frame[] = [];
+    let t = 1.0;
+
+    const stubBus: CanBus = {
+      name: 'slcan-busy',
+      bitrate: 1_000_000,
+      open() {},
+      close() {},
+      send(canId, data) {
+        if (canId === 0x7ff && data[2] === 0x33) {
+          const rep = new Uint8Array(8);
+          rep.set([22, 0, 0x33, data[3]], 0);
+          new DataView(rep.buffer).setFloat32(4, 10.0, true);
+          rxQueue.push(createFrame(t, 0x26, rep));
+          return;
+        }
+        if (canId === 22 && data[0] === 0xff && data[7] === 0xfc) {
+          enabled = true;
+          rxQueue.push(createFrame(t, 0x26, new Uint8Array([0x16, 0x80, 0, 0x80, 0, 0x80, 25, 25])));
+        } else if (canId === 22 && data[0] === 0xff && data[7] === 0xfd) {
+          fdCount += 1;
+          if (dropFirstDisable) {
+            dropFirstDisable = false;
+            // Simulate stale ERR=1 frame still buffered on serial adapter
+            rxQueue.push(createFrame(t, 0x26, new Uint8Array([0x16, 0x80, 0, 0x80, 0, 0x80, 25, 25])));
+            return;
+          }
+          enabled = false;
+          rxQueue.push(createFrame(t, 0x26, new Uint8Array([0x06, 0x80, 0, 0x80, 0, 0x80, 25, 25])));
+        }
+      },
+      recvAll: () => rxQueue.splice(0, rxQueue.length),
+      statusText: () => 'OK',
+    };
+
+    const engine = new Engine(() => {});
+    try {
+      engine.bus = stubBus;
+      engine.doSetDriver(makeDriver('dm', 'DM-J8009P', 22, 0x26));
+      for (let i = 0; i < 5; i++) {
+        t += 0.002;
+        engine.stepOnce();
+      }
+      engine.doEnable();
+      t += 0.002;
+      engine.stepOnce();
+      expect(engine.active).toBe(true);
+      expect(enabled).toBe(true);
+
+      // Call doDisable while stale ERR=1 RX arrives and first 0xFD is lost
+      engine.doDisable();
+      expect(engine.active).toBe(false);
+      // Wait for retry loop (> 25ms) without real sleep by inspecting serviceDisable timing via real stepOnce
+      const end = Date.now() + 120;
+      while (Date.now() < end && enabled) {
+        engine.stepOnce();
+      }
+      expect(fdCount).toBeGreaterThanOrEqual(2);
+      expect(enabled).toBe(false);
+      expect(engine.active).toBe(false);
+      expect(engine.buildState().blocked).toBe(false);
+    } finally {
+      engine.bus = null;
+    }
+  });
+
+  it('keeps ERR=1 idle firmware in standby, unlocks registers, and handles 4-byte AA 01 save replies', async () => {
+    let motorId = 17;
+    let masterId = 0x21;
+    const notices: Array<{ level: string; text: string }> = [];
+    const rxQueue: Frame[] = [];
+
+    const stubBus: CanBus = {
+      name: 'dm-err1-idle',
+      bitrate: 1_000_000,
+      open() {},
+      close() {},
+      send(canId, data) {
+        const now = performance.now() / 1000;
+        if (canId === 0x7ff) {
+          const targetId = data[0] | (data[1] << 8);
+          if (targetId !== motorId) return;
+          if (data[2] === 0xcc) {
+            // Firmware reports ERR=1 even when idle/disabled
+            rxQueue.push(createFrame(now, masterId, new Uint8Array([0x10 | (motorId & 0x0f), 0x80, 0, 0x80, 0, 0x80, 21, 17])));
+          } else if (data[2] === 0x33) {
+            const rep = new Uint8Array(8);
+            rep.set([motorId & 0xff, 0, 0x33, data[3]], 0);
+            const dv = new DataView(rep.buffer);
+            if (data[3] === 0x07) dv.setUint32(4, masterId, true);
+            else if (data[3] === 0x08) dv.setUint32(4, motorId, true);
+            else dv.setFloat32(4, 10.0, true);
+            rxQueue.push(createFrame(now, masterId, rep));
+          } else if (data[2] === 0x55) {
+            const v = new DataView(data.buffer, data.byteOffset + 4, 4).getUint32(0, true);
+            if (data[3] === 0x07) masterId = v;
+            if (data[3] === 0x08) motorId = v;
+            const rep = new Uint8Array(8);
+            rep.set([motorId & 0xff, 0, 0x55, data[3]], 0);
+            rep.set(data.subarray(4, 8), 4);
+            rxQueue.push(createFrame(now, masterId, rep));
+          } else if (data[2] === 0xaa && data[3] === 0x01) {
+            // 4-byte save reply just like real hardware!
+            rxQueue.push(createFrame(now, masterId, new Uint8Array([motorId & 0xff, 0, 0xaa, 0x01])));
+          }
+        } else if (canId === motorId) {
+          // 0xFC / 0xFD / MIT all return ERR=1 when healthy
+          rxQueue.push(createFrame(now, masterId, new Uint8Array([0x10 | (motorId & 0x0f), 0x80, 0, 0x80, 0, 0x80, 21, 17])));
+        }
+      },
+      recvAll: () => rxQueue.splice(0, rxQueue.length),
+      statusText: () => 'OK',
+    };
+
+    const engine = new Engine((ev) => {
+      if (ev.type === 'notice') notices.push({ level: ev.level, text: ev.text });
+    });
+    try {
+      engine.bus = stubBus;
+      engine.doSetDriver(makeDriver('dm', 'DM-J4340-2EC', 17, 0x21));
+      for (let i = 0; i < 6; i++) {
+        engine.stepOnce();
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      engine.stepOnce();
+      engine.stepOnce();
+      // Even though motor returns ERR=1 while idle, engine must stay standby & unblocked
+      expect(engine.lastFb).not.toBeNull();
+      expect(engine.active).toBe(false);
+      expect(engine.buildState().blocked).toBe(false);
+      expect(engine.buildState().codeText).toBe('待机');
+
+      // Change ID 17 -> 23 and Master 0x21 -> 0x27 with 4-byte AA 01 save reply
+      engine.handleCommand({ type: 'changeMotorIds', newMotorId: 23, newMasterId: 0x27 });
+      for (let i = 0; i < 15; i++) {
+        engine.stepOnce();
+      }
+      expect(engine.driver?.motorId).toBe(23);
+      expect(engine.driver?.masterId).toBe(0x27);
+
+      // Enable then disable must not emit a false disable-unconfirmed warning
+      notices.length = 0;
+      engine.doEnable();
+      expect(engine.active).toBe(true);
+      engine.doDisable();
+      expect(engine.active).toBe(false);
+      const end = Date.now() + 180;
+      while (Date.now() < end) {
+        engine.stepOnce();
+      }
+      expect(notices.some((n) => n.level === 'warning' && n.text.includes('失能指令'))).toBe(false);
     } finally {
       engine.bus = null;
     }
